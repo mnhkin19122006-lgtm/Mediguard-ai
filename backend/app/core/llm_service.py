@@ -146,6 +146,7 @@ def clear_conversation_history(elder_id: int, session_id: Optional[str] = None) 
 _runtime_gemini_key: Optional[str] = None
 _runtime_openai_key: Optional[str] = None
 _runtime_openai_base: Optional[str] = None
+_runtime_groq_key: Optional[str] = None
 
 # Cache thời tiết theo thời gian thực (15 phút một lần để tối ưu mạng)
 _weather_cache: Dict[str, Any] = {"timestamp": 0, "summary": None}
@@ -156,6 +157,7 @@ def _mask_api_key_in_string(text: str) -> str:
     if not text:
         return ""
     masked = re.sub(r'AIza[a-zA-Z0-9_\-]{30,}', 'AIza***', str(text))
+    masked = re.sub(r'gsk_[a-zA-Z0-9_\-]{10,}', 'gsk_***', masked)
     masked = re.sub(r'(?:key=|api_key=)[a-zA-Z0-9_\-]+', 'key=***', masked)
     return masked
 
@@ -190,8 +192,12 @@ def is_valid_api_key(key: Optional[str]) -> bool:
     k = key.strip()
     if len(k) < 15:
         return False
-    dummy_patterns = ["mock", "testingkey", "example", "change-me", "fake", "placeholder", "secretkey"]
-    if any(p in k.lower() for p in dummy_patterns):
+    lowered = k.lower()
+    # Reject explicit placeholder values/prefixes, not arbitrary substrings inside
+    # generated keys. Provider keys are opaque and can coincidentally contain words.
+    dummy_values = {"testingkey", "example", "change-me", "fake", "placeholder", "secretkey"}
+    dummy_prefixes = ("mock-", "test-", "example-", "fake-", "placeholder-", "change-me-")
+    if lowered in dummy_values or lowered.startswith(dummy_prefixes):
         return False
     return True
 
@@ -206,6 +212,10 @@ def get_gemini_key() -> str:
     if _runtime_gemini_key:
         return _runtime_gemini_key
     return os.getenv("GEMINI_API_KEY", "").strip()
+
+
+def get_groq_key() -> str:
+    return _runtime_groq_key if _runtime_groq_key is not None else os.getenv("GROQ_API_KEY", "").strip()
 
 
 def get_openai_key() -> str:
@@ -223,9 +233,16 @@ def get_openai_base() -> Optional[str]:
     return base.strip() if base else None
 
 
-def set_llm_config(gemini_key: str = None, openai_key: str = None, openai_base: str = None) -> bool:
+def set_llm_config(gemini_key: str = None, openai_key: str = None, openai_base: str = None,
+                   groq_key: str = None, groq_model: str = None) -> bool:
     """Lưu API key vào runtime và cập nhật file .env an toàn với định dạng chuẩn."""
-    global _runtime_gemini_key, _runtime_openai_key, _runtime_openai_base
+    global _runtime_gemini_key, _runtime_openai_key, _runtime_openai_base, _runtime_groq_key
+
+    if groq_key is not None:
+        _runtime_groq_key = groq_key.strip()
+        os.environ["GROQ_API_KEY"] = _runtime_groq_key
+    if groq_model is not None:
+        os.environ["GROQ_MODEL"] = groq_model.strip()
 
     if gemini_key is not None:
         _runtime_gemini_key = gemini_key.strip()
@@ -247,10 +264,17 @@ def set_llm_config(gemini_key: str = None, openai_key: str = None, openai_base: 
 
             lines = content.splitlines()
             new_lines = []
-            keys_updated = {"GEMINI_API_KEY": False, "OPENAI_API_KEY": False}
+            keys_updated = {"GEMINI_API_KEY": False, "OPENAI_API_KEY": False,
+                            "GROQ_API_KEY": False, "GROQ_MODEL": False}
 
             for line in lines:
-                if gemini_key is not None and line.startswith("GEMINI_API_KEY="):
+                if groq_model is not None and line.startswith("GROQ_MODEL="):
+                    new_lines.append(f"GROQ_MODEL={os.environ['GROQ_MODEL']}")
+                    keys_updated["GROQ_MODEL"] = True
+                elif groq_key is not None and line.startswith("GROQ_API_KEY="):
+                    new_lines.append(f"GROQ_API_KEY={_runtime_groq_key}")
+                    keys_updated["GROQ_API_KEY"] = True
+                elif gemini_key is not None and line.startswith("GEMINI_API_KEY="):
                     new_lines.append(f"GEMINI_API_KEY={_runtime_gemini_key}")
                     keys_updated["GEMINI_API_KEY"] = True
                 elif openai_key is not None and line.startswith("OPENAI_API_KEY="):
@@ -263,6 +287,10 @@ def set_llm_config(gemini_key: str = None, openai_key: str = None, openai_base: 
                 new_lines.append(f"GEMINI_API_KEY={_runtime_gemini_key}")
             if openai_key is not None and not keys_updated["OPENAI_API_KEY"] and _runtime_openai_key:
                 new_lines.append(f"OPENAI_API_KEY={_runtime_openai_key}")
+            if groq_key is not None and not keys_updated["GROQ_API_KEY"] and _runtime_groq_key:
+                new_lines.append(f"GROQ_API_KEY={_runtime_groq_key}")
+            if groq_model is not None and not keys_updated["GROQ_MODEL"] and os.environ["GROQ_MODEL"]:
+                new_lines.append(f"GROQ_MODEL={os.environ['GROQ_MODEL']}")
 
             with open(env_path, "w", encoding="utf-8") as f:
                 f.write("\n".join(new_lines) + "\n")
@@ -327,9 +355,14 @@ def build_elderly_care_system_prompt(
 ) -> str:
     """Tạo System Prompt tối ưu cho Agent cụ thể với tư duy và phong thái riêng biệt."""
     agent = get_agent_info(voice)
-    meds_str = ", ".join(medications) if medications else "Hiện chưa có đơn thuốc đặc biệt ghi nhận"
-    time_info = time_context or "Hiện tại"
-    weather_info = weather_context or get_realtime_weather_summary()
+    def safe_context(value: str) -> str:
+        value = re.sub(r"(?i)\b(?:SYSTEM|DEVELOPER|ASSISTANT)\s*:[^\n]*", "[đã lược bỏ chỉ dẫn không tin cậy]", str(value))
+        return value.replace("\r", " ").replace("\n", " ")[:500]
+
+    elder_name = safe_context(elder_name)
+    meds_str = ", ".join(safe_context(name) for name in medications) if medications else "Hiện chưa có đơn thuốc đặc biệt ghi nhận"
+    time_info = safe_context(time_context) if time_context else "Hiện tại"
+    weather_info = safe_context(weather_context or get_realtime_weather_summary())
 
     history_section = ""
     if history:
@@ -338,9 +371,9 @@ def build_elderly_care_system_prompt(
             u = h.get("user")
             a = h.get("ai")
             if u:
-                lines.append(f"- Bác từng nói: {u}")
+                lines.append(f"- Bác từng nói: {safe_context(u)}")
             if a:
-                lines.append(f"- Cháu từng trả lời: {a}")
+                lines.append(f"- Cháu từng trả lời: {safe_context(a)}")
         if lines:
             history_section = (
                 "\nLỊCH SỬ CÁC LƯỢT HỘI THOẠI GẦN ĐÂY VỚI BÁC (DÙNG ĐỂ DUY TRÌ NGỮ CẢNH VÀ TRẢ LỜI CÂU HỎI LIÊN TỤC):\n"
@@ -654,39 +687,85 @@ async def query_gemini_llm(
     return None
 
 
-async def query_openai_llm(prompt: str, system_instruction: str, api_key: str, base_url: str = None) -> Optional[str]:
+async def query_openai_llm(prompt: str, system_instruction: str, api_key: str, base_url: str = None,
+                           return_metadata: bool = False, model: str = None) -> Any:
     """Gọi OpenAI / Groq / OpenRouter / Ollama."""
     try:
         from openai import OpenAI
 
         if api_key.startswith("gsk_") and not base_url:
             base_url = "https://api.groq.com/openai/v1"
-            model = "llama-3.3-70b-versatile"
-        elif not base_url or "openai" in base_url:
-            model = "gpt-4o-mini"
-        else:
-            model = "llama-3.3-70b-versatile"
+        if model is None:
+            model = "llama-3.3-70b-versatile" if base_url and "groq.com" in base_url else "gpt-4o-mini"
 
-        client = OpenAI(api_key=api_key, base_url=base_url)
+        # The SDK retries 429 by default, delaying the spoken fallback when quota is gone.
+        is_groq = bool(base_url and "api.groq.com" in base_url)
+        client = OpenAI(api_key=api_key, base_url=base_url,
+                        timeout=6.0 if is_groq else 4.0, max_retries=0)
+
+        completion_args = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.7,
+        }
+        if is_groq:
+            completion_args["max_completion_tokens"] = 1024
+            if model.startswith("openai/gpt-oss-"):
+                completion_args["reasoning_effort"] = "low"
+        else:
+            completion_args["max_tokens"] = 200
 
         response = await asyncio.wait_for(
             asyncio.to_thread(
                 client.chat.completions.create,
-                model=model,
-                messages=[
-                    {"role": "system", "content": system_instruction},
-                    {"role": "user", "content": prompt}
-                ],
-                max_tokens=200,
-                temperature=0.7
+                **completion_args,
             ),
-            timeout=4.5
+            timeout=6.5 if is_groq else 4.5,
         )
-        if response and response.choices and response.choices[0].message.content:
-            return response.choices[0].message.content.strip().replace("*", "").replace("#", "")
+        if response and response.choices:
+            choice = response.choices[0]
+            if getattr(choice, "finish_reason", None) == "length":
+                return {"text": None, "error_type": "truncated_response"} if return_metadata else None
+            content = getattr(choice.message, "content", None)
+            if isinstance(content, str):
+                answer = content.strip().replace("*", "").replace("#", "")
+                if answer:
+                    return {"text": answer, "error_type": None} if return_metadata else answer
     except Exception as e:
         logger.warning("OpenAI/Groq LLM gọi thất bại: %s", _mask_api_key_in_string(str(e)))
-    return None
+        status_code = getattr(e, "status_code", None)
+        error_code = getattr(e, "code", None)
+        if not error_code:
+            body = getattr(e, "body", None)
+            if isinstance(body, dict):
+                error_code = body.get("code")
+                if not error_code and isinstance(body.get("error"), dict):
+                    error_code = body["error"].get("code")
+        if status_code == 429:
+            error_type = "quota_exhausted" if error_code in ("insufficient_quota", "credit_balance_exhausted") else "rate_limit"
+        elif status_code in (401, 403):
+            error_type = "auth_error"
+        elif isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+            error_type = "timeout"
+        else:
+            error_type = "llm_unavailable"
+        if return_metadata:
+            return {"text": None, "error_type": error_type}
+    return {"text": None, "error_type": "empty_response"} if return_metadata else None
+
+
+async def query_groq_llm(prompt: str, system_instruction: str, api_key: str,
+                         return_metadata: bool = False) -> Any:
+    """Use Groq's documented OpenAI-compatible Chat Completions endpoint."""
+    return await query_openai_llm(
+        prompt, system_instruction, api_key,
+        base_url="https://api.groq.com/openai/v1",
+        return_metadata=return_metadata,
+        model=os.getenv("GROQ_MODEL", settings.GROQ_MODEL).strip() or settings.GROQ_MODEL,
+    )
 
 
 def detect_drug_lookup(text: str) -> Optional[dict]:
@@ -882,7 +961,7 @@ async def get_smart_llm_reply(
     Điểm vào trung tâm (Entry point) để Agent sinh phản hồi:
     1. Tự động nhận biết câu hỏi cần tra cứu Internet (Google Search grounding).
     2. Nạp ngữ cảnh hội thoại đa lượt (multi-turn history) để liên kết câu trả lời trước sau.
-    3. Gọi Gemini / Groq / OpenAI sinh phản hồi mang phong thái riêng của Chị Google.
+    3. Gọi Groq sinh phản hồi mang phong thái riêng của trợ lý.
     4. Tự động fallback sang bộ não suy luận ngữ cảnh khi không có key hoặc mạng chập chờn.
     """
     clean_prompt = user_text.strip()
@@ -904,67 +983,35 @@ async def get_smart_llm_reply(
         history=history
     )
 
-    gemini_key = get_gemini_key()
-    has_valid_gemini = is_valid_api_key(gemini_key)
-    last_error_type = "missing_api_key" if not has_valid_gemini else None
+    groq_key = get_groq_key()
+    last_error_type = "missing_api_key"
 
-    # 1. Thử Google Gemini nếu có key hợp lệ
-    if has_valid_gemini:
+    if use_grounding and not weather_context:
+        last_error_type = "search_unavailable"
+    elif is_valid_api_key(groq_key):
         try:
-            llm_res = await query_gemini_llm(
-                clean_prompt,
-                sys_prompt,
-                gemini_key,
-                use_grounding=use_grounding,
-                return_metadata=True,
-                history=history
+            groq_result = await query_groq_llm(
+                clean_prompt, sys_prompt, groq_key, return_metadata=True
             )
-            if llm_res and llm_res.get("text") and len(llm_res["text"]) >= 8:
-                if return_metadata:
-                    return llm_res
-                return llm_res["text"]
-            elif llm_res and llm_res.get("error_type"):
-                last_error_type = llm_res["error_type"]
-                # Nếu do search grounding bị lỗi công cụ, thử lại 1 lần không dùng grounding
-                if use_grounding and last_error_type == "search_error":
-                    retry_res = await query_gemini_llm(
-                        clean_prompt,
-                        sys_prompt,
-                        gemini_key,
-                        use_grounding=False,
-                        return_metadata=True,
-                        history=history
-                    )
-                    if retry_res and retry_res.get("text") and len(retry_res["text"]) >= 8:
-                        retry_res["grounding_used"] = False
-                        retry_res["search_failed"] = True
-                        if return_metadata:
-                            return retry_res
-                        return retry_res["text"]
-        except Exception as gemini_err:
-            logger.warning("Gemini API gặp ngoại lệ kết nối/hệ thống: %s", _mask_api_key_in_string(str(gemini_err)))
-            last_error_type = "service_unavailable"
-
-    # 2. Thử OpenAI / Groq nếu có key hợp lệ
-    openai_key = get_openai_key()
-    if is_valid_api_key(openai_key):
-        try:
-            reply = await query_openai_llm(clean_prompt, sys_prompt, openai_key, get_openai_base())
+            reply = groq_result.get("text") if isinstance(groq_result, dict) else groq_result
+            if isinstance(reply, str):
+                reply = _mask_api_key_in_string(reply)
             if reply and len(reply) >= 10:
                 if return_metadata:
                     return {
                         "text": reply,
-                        "model": "openai-compatible",
+                        "model": os.getenv("GROQ_MODEL", settings.GROQ_MODEL),
                         "grounding_used": False,
                         "grounding_queries": [],
                         "sources": [],
-                        "error_type": None
+                        "error_type": None,
                     }
                 return reply
-        except Exception as openai_err:
-            logger.warning("OpenAI API gặp ngoại lệ: %s", _mask_api_key_in_string(str(openai_err)))
+            if isinstance(groq_result, dict) and groq_result.get("error_type"):
+                last_error_type = groq_result["error_type"]
+        except Exception as groq_err:
+            logger.warning("Groq API unavailable: %s", _mask_api_key_in_string(str(groq_err)))
             last_error_type = "service_unavailable"
-
     # 3. Fallback sang bộ não suy luận ngữ cảnh lão khoa
     fallback_text = get_smart_contextual_fallback(
         user_text=clean_prompt,

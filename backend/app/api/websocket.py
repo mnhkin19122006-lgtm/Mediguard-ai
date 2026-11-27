@@ -3,7 +3,16 @@ import json
 import logging
 import time
 from typing import Set, Optional
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException
+from app.database import SessionLocal
+from app.core.security import websocket_token, user_from_token
+from app.models.user import Role
+from app.models.schedule import Schedule
+from app.models.medication import Medication
+from app.models.call_report import AICallReport
+from app.models.delivery import ReminderDelivery, DeliveryStatus
+from app.models.occurrence import MedicationOccurrence, OccurrenceStatus
+from datetime import datetime, timedelta
 
 logger = logging.getLogger("mediguard.websocket")
 
@@ -23,11 +32,18 @@ def set_main_loop(loop: asyncio.AbstractEventLoop):
 
 class ConnectionManager:
     def __init__(self):
-        self.active_connections: Set[WebSocket] = set()
+        self.active_connections = {}
 
     async def connect(self, websocket: WebSocket):
-        await websocket.accept()
-        self.active_connections.add(websocket)
+        token = websocket_token(websocket)
+        try:
+            with SessionLocal() as db:
+                user = user_from_token(token, db)
+        except HTTPException:
+            await websocket.close(code=1008)
+            return False
+        await websocket.accept(subprotocol="mediguard" if "mediguard" in websocket.scope.get("subprotocols", []) else None)
+        self.active_connections[websocket] = token
         logger.info(f"WebSocket client connected. Total clients: {len(self.active_connections)}")
         # Gửi thông điệp kết nối thành công với time server
         await websocket.send_json({
@@ -36,9 +52,28 @@ class ConnectionManager:
             "timestamp": time.time(),
             "active_clients": len(self.active_connections)
         })
+        if user.role == Role.ELDER:
+            with SessionLocal() as db:
+                pending = db.query(ReminderDelivery, MedicationOccurrence, Schedule).join(
+                    MedicationOccurrence, ReminderDelivery.occurrence_id == MedicationOccurrence.id
+                ).join(Schedule, MedicationOccurrence.schedule_id == Schedule.id).filter(
+                    MedicationOccurrence.elder_id == user.id,
+                    MedicationOccurrence.status == OccurrenceStatus.TRIGGERED,
+                    MedicationOccurrence.timezone_verified.is_(True),
+                    Schedule.is_active.is_(True),
+                    ReminderDelivery.status.in_([DeliveryStatus.PENDING, DeliveryStatus.SENDING]),
+                    MedicationOccurrence.scheduled_at_utc >= datetime.utcnow() - timedelta(hours=24),
+                ).all()
+                for delivery, occurrence, schedule in pending:
+                    await websocket.send_json({"type": "incoming_call", "data": {
+                        "delivery_id": delivery.id, "elder_id": user.id,
+                        "schedule_id": schedule.id, "scheduled_time": schedule.target_time,
+                        "time_period": schedule.time_period, "call_type": "AUTOMATIC_REMINDER",
+                    }})
+        return True
 
     def disconnect(self, websocket: WebSocket):
-        self.active_connections.discard(websocket)
+        self.active_connections.pop(websocket, None)
         logger.info(f"WebSocket client disconnected. Total clients: {len(self.active_connections)}")
 
     async def broadcast(self, message: dict):
@@ -52,7 +87,23 @@ class ConnectionManager:
 
         async def _send(connection: WebSocket):
             try:
+                # Recheck account, token expiry and current family links for every event.
+                with SessionLocal() as db:
+                    user = user_from_token(self.active_connections[connection], db)
+                    payload = message.get("data", {})
+                    elder_id = payload.get("elder_id") or (payload.get("symptom") or {}).get("elder_id")
+                    if elder_id is None:
+                        for key, model in (("schedule_id", Schedule), ("medication_id", Medication), ("report_id", AICallReport)):
+                            if payload.get(key) is not None:
+                                record = db.get(model, payload[key])
+                                elder_id = record.elder_id if record else None
+                                break
+                    if user.role != Role.ADMIN and (elder_id is None or not user.can_access_elder(elder_id)):
+                        return
                 await connection.send_json(message)
+            except HTTPException:
+                dead_connections.add(connection)
+                await connection.close(code=1008)
             except Exception as e:
                 logger.warning(f"Error sending message to websocket: {e}")
                 dead_connections.add(connection)
@@ -64,7 +115,7 @@ class ConnectionManager:
         )
 
         for dead in dead_connections:
-            self.active_connections.discard(dead)
+            self.active_connections.pop(dead, None)
 
 
 manager = ConnectionManager()
@@ -126,7 +177,8 @@ def ws_ping_http():
 
 @router.websocket("/updates")
 async def websocket_endpoint(websocket: WebSocket):
-    await manager.connect(websocket)
+    if not await manager.connect(websocket):
+        return
     try:
         while True:
             # Lắng nghe ping / message từ client để duy trì kết nối và tính RTT chuẩn xác
@@ -143,6 +195,20 @@ async def websocket_endpoint(websocket: WebSocket):
                         "server_time": time.time(),
                         "active_clients": len(manager.active_connections)
                     })
+                elif msg_type == "delivery_ack":
+                    delivery_id = parsed.get("delivery_id")
+                    if type(delivery_id) is not int or delivery_id <= 0:
+                        continue
+                    with SessionLocal() as db:
+                        user = user_from_token(manager.active_connections[websocket], db)
+                        delivery = db.get(ReminderDelivery, delivery_id)
+                        if delivery:
+                            occurrence = db.get(MedicationOccurrence, delivery.occurrence_id)
+                            if user.role == Role.ELDER and occurrence and occurrence.elder_id == user.id:
+                                if delivery.status in (DeliveryStatus.PENDING, DeliveryStatus.SENDING):
+                                    delivery.status = DeliveryStatus.DELIVERED
+                                    delivery.delivered_at = datetime.utcnow()
+                                    db.commit()
                 else:
                     await websocket.send_json({
                         "type": "ack",

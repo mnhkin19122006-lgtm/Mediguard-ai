@@ -108,19 +108,23 @@ export default function ElderVoiceControl({
         if (isFinal) {
           handleIncomingSpeech(text.trim());
         } else {
-          // Chờ 650ms sau khi Bác ngưng nói thì mới xử lý, không bao giờ ngắt lời giữa chừng
+          // Chờ đủ lâu để không gửi một câu đang nói dở.
           silenceTimerRef.current = setTimeout(() => {
             if (text && text.trim().length >= 2) {
               handleIncomingSpeech(text.trim());
             }
-          }, 650);
+          }, 2500);
         }
       },
       (error) => {
         console.warn('Speech recognition error:', error);
         setIsListening(false);
-        if (error === 'not-allowed') {
-          setMicNotice('Trình duyệt chưa cho phép dùng micro. Bác hãy bấm chọn các câu lệnh mẫu bên dưới nhé!');
+        if (['not-allowed', 'service-not-allowed', 'permission-denied'].includes(error)) {
+          setMicNotice('Micro bị chặn. Hãy mở link bằng Safari/Chrome, cấp quyền micro cho trang rồi chạm lại nút micro.');
+        } else if (error === 'audio-capture') {
+          setMicNotice('Không tìm thấy micro. Hãy kiểm tra quyền micro trong cài đặt điện thoại.');
+        } else if (error === 'transcription-failed') {
+          setMicNotice('Đã thu âm nhưng chưa chuyển được thành chữ. Hãy thử lại khi mạng ổn định.');
         }
       },
       () => {
@@ -150,10 +154,12 @@ export default function ElderVoiceControl({
       setTranscript('');
       setMicNotice('');
       setSymptomAlert(null);
-      const timer = setTimeout(() => {
-        startListening();
-      }, 350);
-      return () => clearTimeout(timer);
+      if (/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+        setMicNotice('Chạm nút micro để bắt đầu nói và cấp quyền micro khi được hỏi.');
+      } else {
+        const timer = setTimeout(() => startListening(), 350);
+        return () => clearTimeout(timer);
+      }
     } else {
       if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
       stopListening();
@@ -162,9 +168,9 @@ export default function ElderVoiceControl({
     }
   }, [isOpen]);
 
-  const startListening = async () => {
-    await unlockAllAudio();
+  const startListening = () => {
     stopAllSpeech();
+    void unlockAllAudio();
     setIsSpeaking(false);
     setMicNotice('');
     setTranscript('');
@@ -181,6 +187,7 @@ export default function ElderVoiceControl({
     } catch (e) {
       console.warn('Cannot start recognition:', e);
       setIsListening(false);
+      setMicNotice('Không bật được micro. Hãy mở bằng Safari/Chrome và chạm lại nút micro.');
     }
   };
 
@@ -349,30 +356,42 @@ export default function ElderVoiceControl({
       // 7. XÁC NHẬN ĐÃ UỐNG THUỐC
       case COMMAND_TYPES.ACTION_CONFIRM_INTAKE: {
         playChimeSound();
-        let targetSchId = activeSchedule?.id;
-        if (!targetSchId) {
+        try {
+          const list = await fetchSchedules(targetElderId);
+          const pending = list.find((s) => !s.status?.user_responded);
+          const targetSchedule = pending || (activeSchedule && !activeSchedule.status?.user_responded ? activeSchedule : null);
+          if (!targetSchedule) {
+            const message = 'Hiện không có cữ thuốc nào đang chờ xác nhận.';
+            setAiReply(message);
+            await speakFeedback(message);
+            break;
+          }
+          // ASR/intent recognition only opens this user action. The user must
+          // approve the exact schedule in a separate browser confirmation.
+          const approved = window.confirm(`Bác xác nhận đã uống thuốc cữ ${targetSchedule.time_period} hôm nay?`);
+          if (!approved) {
+            const message = 'Cháu chưa ghi nhận đã uống thuốc. Bác có thể xác nhận sau ạ.';
+            setAiReply(message);
+            await speakFeedback(message);
+            break;
+          }
           try {
-            const list = await fetchSchedules(targetElderId);
-            if (list && list.length > 0) {
-              const pending = list.find((s) => !s.status?.user_responded);
-              targetSchId = pending ? pending.id : list[0].id;
-            }
-          } catch (e) {}
-        }
-
-        if (targetSchId) {
-          try {
-            const resp = await respondSchedule(targetSchId, 'HEARD', `Xác nhận bằng giọng nói: "${rawText}"`);
+            const resp = await respondSchedule(targetSchedule.id, 'HEARD', `Xác nhận sau lời nói: "${rawText}"`);
             if (onRefreshSchedules) onRefreshSchedules();
             const replyMsg = resp.speech_text || command.reply;
             setAiReply(replyMsg);
             await speakFeedback(replyMsg, resp.audio_url);
             return;
-          } catch (e) {}
+          } catch (e) {
+            const message = 'Chưa thể ghi nhận cữ thuốc này. Bác vui lòng kiểm tra lại lịch thuốc.';
+            setAiReply(message);
+            await speakFeedback(message);
+          }
+        } catch (e) {
+          const message = 'Chưa tải được lịch thuốc để xác nhận. Bác vui lòng thử lại.';
+          setAiReply(message);
+          await speakFeedback(message);
         }
-
-        setAiReply(command.reply);
-        await speakFeedback(command.speechText);
         break;
       }
 
@@ -515,6 +534,9 @@ export default function ElderVoiceControl({
         try {
           const data = await fastAIReply(targetElderId, rawText, selectedVoice, voiceRate);
           if (data && data.reply) {
+            setMicNotice(data.intent === 'COMPANION_CHAT'
+              ? 'AI hội thoại chưa kết nối được; câu trả lời này do chế độ dự phòng tạo ra.'
+              : '');
             setAiReply(data.reply);
             if (data.symptom_detected) {
               setSymptomAlert({
@@ -530,7 +552,8 @@ export default function ElderVoiceControl({
           console.warn('Lỗi gọi fastAIReply:', e);
         }
 
-        const fallbackMsg = 'Dạ cháu đã lắng nghe Bác rồi ạ. Bác nhớ uống đủ nước ấm và giữ gìn sức khỏe nhé!';
+        const fallbackMsg = 'Xin lỗi Bác, cháu chưa kết nối được để trả lời câu hỏi này. Bác vui lòng thử lại sau một lát ạ.';
+        setMicNotice('Không thể kết nối trợ lý AI. Vui lòng thử lại.');
         setAiReply(fallbackMsg);
         await speakFeedback(fallbackMsg);
         break;

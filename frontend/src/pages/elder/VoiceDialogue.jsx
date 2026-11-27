@@ -64,12 +64,19 @@ export default function VoiceDialogue({ onBack, currentUser, elderId = null }) {
             if (text && text.trim().length >= 2 && !isExecutingRef.current) {
               handleSpeechProcessing(text.trim());
             }
-          }, 650);
+          }, 2500);
         }
       },
       (err) => {
         console.warn('Lỗi nhận diện:', err);
         setIsListening(false);
+        if (['not-allowed', 'service-not-allowed', 'permission-denied'].includes(err)) {
+          setMicNotice('Micro bị chặn. Hãy mở bằng Safari/Chrome và cho phép trang dùng micro.');
+        } else if (err === 'audio-capture') {
+          setMicNotice('Không tìm thấy micro. Hãy kiểm tra quyền micro trên điện thoại.');
+        } else if (err === 'transcription-failed') {
+          setMicNotice('Đã thu âm nhưng chưa chuyển được thành chữ. Hãy thử lại khi mạng ổn định.');
+        }
       },
       () => {
         setIsListening(false);
@@ -97,9 +104,9 @@ export default function VoiceDialogue({ onBack, currentUser, elderId = null }) {
     setIsListening(false);
   };
 
-  const startListening = async () => {
-    await unlockAllAudio();
+  const startListening = () => {
     stopAllSpeech();
+    void unlockAllAudio();
     setMicNotice('');
     if (!recognizerRef.current) {
       setMicNotice('Trình duyệt chưa cấp quyền micro. Bác có thể chạm vào các câu mẫu bên dưới để trò chuyện với cháu nhé!');
@@ -116,6 +123,7 @@ export default function VoiceDialogue({ onBack, currentUser, elderId = null }) {
     } catch (e) {
       console.warn('Lỗi bật micro:', e);
       setIsListening(false);
+      setMicNotice('Không bật được micro. Hãy chạm lại nút micro trong Safari/Chrome.');
     }
   };
 
@@ -166,6 +174,13 @@ export default function VoiceDialogue({ onBack, currentUser, elderId = null }) {
       );
 
       if (data && data.reply) {
+        setMicNotice(data.intent === 'COMPANION_CHAT'
+          ? data.llm_error_type === 'quota_exhausted'
+            ? 'AI hội thoại đã hết hạn mức API. Bác đang nhận câu trả lời dự phòng; người chăm sóc cần cập nhật hạn mức hoặc khóa API.'
+            : data.llm_error_type === 'auth_error'
+              ? 'Khóa API hội thoại không hợp lệ. Bác đang nhận câu trả lời dự phòng; người chăm sóc cần cập nhật khóa API.'
+              : 'AI hội thoại chưa kết nối được; câu trả lời này do chế độ dự phòng tạo ra.'
+          : '');
         setReply(data.reply);
         setLastAudioUrl(data.audio_url || null);
         setGroundingUsed(Boolean(data.grounding_used));
@@ -193,15 +208,8 @@ export default function VoiceDialogue({ onBack, currentUser, elderId = null }) {
       }
     } catch (err) {
       console.warn('Lỗi xử lý giọng nói:', err);
-      const lower = userText.toLowerCase().trim();
-      let fallback = 'Dạ cháu đã ghi nhận thông tin của Bác rồi ạ. Bác nhớ uống đủ nước ấm và nghỉ ngơi nhé.';
-      if (lower.includes('uống rồi') || lower.includes('uống xong') || lower.includes('đã uống')) {
-        fallback = 'Dạ cháu đã ghi nhận Bác vừa uống thuốc xong rồi ạ. Cháu đã lưu vào sổ và báo cho gia đình rồi.';
-      } else if (lower.includes('chóng mặt') || lower.includes('đau đầu') || lower.includes('buồn nôn') || lower.includes('mệt')) {
-        fallback = 'Dạ thưa Bác, cháu đã lưu triệu chứng vào sổ theo dõi hôm nay và báo ngay cho con cháu rồi ạ. Bác ngồi nghỉ ngơi tại chỗ nhé.';
-        setSymptomAlertInfo({ name: 'Triệu chứng mệt mỏi', date: new Date().toLocaleDateString('vi-VN'), time: 'Vừa xong' });
-      }
-
+      const fallback = 'Xin lỗi Bác, cháu chưa kết nối được để trả lời câu hỏi này. Bác vui lòng thử lại sau một lát ạ.';
+      setMicNotice(`Không thể kết nối trợ lý AI: ${err.message || 'Lỗi kết nối'}`);
       setReply(fallback);
       setIsPlayingVoice(true);
       await playVoiceSpeech(null, fallback, GOOGLE_VOICE, voiceRateRef.current);

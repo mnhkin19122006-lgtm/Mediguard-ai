@@ -13,7 +13,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # Base Paths
 BASE_DIR = Path(__file__).resolve().parent.parent
 ROOT_DIR = BASE_DIR.parent
-STORAGE_DIR = BASE_DIR / "storage"
+
+# Load .env configuration before resolving any configurable paths.
+load_dotenv(ROOT_DIR / ".env")
+load_dotenv(BASE_DIR / ".env")
+
+STORAGE_DIR = Path(os.getenv("MEDIGUARD_STORAGE_DIR", str(BASE_DIR / "storage"))).expanduser()
+if not STORAGE_DIR.is_absolute():
+    STORAGE_DIR = BASE_DIR / STORAGE_DIR
+STORAGE_DIR = STORAGE_DIR.resolve()
 AUDIO_CACHE_DIR = STORAGE_DIR / "audio_cache"
 REF_IMAGES_DIR = STORAGE_DIR / "reference_images"
 CAPTURED_IMAGES_DIR = STORAGE_DIR / "captured_images"
@@ -21,20 +29,20 @@ CAPTURED_IMAGES_DIR = STORAGE_DIR / "captured_images"
 REFERENCE_IMG_DIR = REF_IMAGES_DIR
 UPLOAD_IMG_DIR = STORAGE_DIR / "uploaded_checks"
 
-# Load .env configuration
-load_dotenv(ROOT_DIR / ".env")
-load_dotenv(BASE_DIR / ".env")
-
 # Ensure directories exist
 for _p in (STORAGE_DIR, AUDIO_CACHE_DIR, REF_IMAGES_DIR, CAPTURED_IMAGES_DIR, UPLOAD_IMG_DIR):
     _p.mkdir(parents=True, exist_ok=True)
 
 # Legacy Config Exports (Used by legacy routes, database, and background workers)
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{BASE_DIR / 'mediguard.db'}")
-SECRET_KEY = os.getenv("SECRET_KEY", "mediguard-secret-key-super-secure-change-in-prod-2026")
+SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
+if (not SECRET_KEY or len(SECRET_KEY) < 32
+        or "change-me" in SECRET_KEY.lower()
+        or SECRET_KEY == "mediguard-secret-key-super-secure-change-in-prod-2026"):
+    raise RuntimeError("SECRET_KEY must be set to a unique value of at least 32 characters")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7  # 7 days
-CAREGIVER_PIN = os.getenv("CAREGIVER_PIN", "1234")
+CAREGIVER_PIN = os.getenv("CAREGIVER_PIN", "").strip()
 NO_RESPONSE_MINUTES = int(os.getenv("NO_RESPONSE_MINUTES", "15"))
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
@@ -65,6 +73,8 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379/0"
 
     # AI & LLM Providers
+    GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
+    GROQ_MODEL: str = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "mock-gemini-key")
     GEMINI_FAST_MODEL: str = os.getenv("GEMINI_FAST_MODEL", "gemini-3.5-flash-lite")
     GEMINI_PRO_MODEL: str = "gemini-2.5-pro"

@@ -223,12 +223,12 @@ export default function ElderHome({
             </p>
           </div>
 
-          {/* Đồng hồ chữ số rõ nét */}
-          <div className="bg-slate-900/90 px-7 py-5 rounded-2xl border border-teal-500/30 text-center flex flex-col items-center justify-center shrink-0">
-            <span className="text-[11px] font-mono uppercase tracking-widest text-teal-300 mb-1">
+          {/* Đồng hồ chữ số rõ nét - Tối ưu Mobile: Căn giữa và thu nhỏ nhẹ trên màn hình bé */}
+          <div className="bg-slate-900/90 px-5 py-4 sm:px-7 sm:py-5 rounded-2xl border border-teal-500/30 text-center flex flex-col items-center justify-center shrink-0">
+            <span className="text-[10px] sm:text-[11px] font-mono uppercase tracking-widest text-teal-300 mb-1">
               Giờ hiện tại
             </span>
-            <div className="font-mono font-bold text-5xl sm:text-6xl md:text-7xl text-[#2DD4BF] tracking-tight leading-none">
+            <div className="font-mono font-bold text-4xl sm:text-6xl md:text-7xl text-[#2DD4BF] tracking-tight leading-none">
               {currentTime || '--:--'}
             </div>
           </div>

@@ -18,12 +18,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from app.config import STORAGE_DIR, REF_IMAGES_DIR
-from app.database import engine, Base, SessionLocal
+from app.database import engine, Base, SessionLocal, check_database_health, schema_readiness
+from sqlalchemy.exc import SQLAlchemyError
 from app.models import (
     User, Medication, Schedule,
     AICallReport, CallStatus, MedicationAdherence, FollowupPriority
 )
 from app.core.security import get_password_hash
+from app.core.security import websocket_token, user_from_token
+from app.core.clinical_access import require_clinical_demo, clinical_demo_enabled
+from fastapi import Depends, HTTPException
+from app.models.user import Role
 from app.core.scheduler_service import start_scheduler, shutdown_scheduler
 from app.voice.tts_service import (
     text_to_speech,
@@ -34,6 +39,7 @@ from app.voice.tts_service import (
 )
 
 from app.api.v1 import webhooks, patients, triage_tickets, analytics
+from app.api.visit_shares import router as visit_shares_router
 from app.services.clinical_triage.ticket_dispatcher import ticket_dispatcher
 from app.api import (
     auth_router,
@@ -93,7 +99,7 @@ def seed_sample_data():
     """
     if not SEED_DEMO_DATA:
         logger.info("Bỏ qua nạp dữ liệu mẫu (SEED_DEMO_DATA=false).")
-        return
+        return True
 
     db = SessionLocal()
     try:
@@ -284,9 +290,11 @@ def seed_sample_data():
                 db.add_all([rep1, rep2, rep3])
                 db.commit()
                 logger.info(">>> Đã nạp thành công 3 báo cáo cuộc gọi AI mẫu theo 3 tình huống!")
+        return True
     except Exception:
         db.rollback()
         logger.exception("Lỗi khi nạp dữ liệu mẫu")
+        return False
     finally:
         db.close()
 
@@ -374,45 +382,66 @@ async def precache_essential_audio():
 # ----------------------------------------------------------------------
 # Lifespan & App
 # ----------------------------------------------------------------------
+def _medication_timezones_configured():
+    """Do not start medication jobs when active schedules lack a local zone."""
+    from app.services.medication_time import patient_zone
+    db = SessionLocal()
+    try:
+        elders = db.query(User).join(Schedule, Schedule.elder_id == User.id).filter(
+            User.role == Role.ELDER, User.is_active.is_(True), Schedule.is_active.is_(True)
+        ).distinct().all()
+        return all(patient_zone(elder) for elder in elders)
+    except (ValueError, SQLAlchemyError):
+        return False
+    finally:
+        db.close()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Khởi tạo bảng DB và đảm bảo các cột mới tồn tại
-    Base.metadata.create_all(bind=engine)
-    with engine.connect() as conn:
-        try:
-            cols = [row[1] for row in conn.exec_driver_sql("PRAGMA table_info(schedules)").fetchall()]
-            if "reference_image" not in cols:
-                conn.exec_driver_sql("ALTER TABLE schedules ADD COLUMN reference_image VARCHAR")
-            if "compartment_number" not in cols:
-                conn.exec_driver_sql("ALTER TABLE schedules ADD COLUMN compartment_number INTEGER DEFAULT 1")
-            conn.commit()
-        except Exception as e:
-            logger.warning(f"Lỗi kiểm tra schema schedules: {e}")
-
-    seed_sample_data()
-
-    # Thiết lập main event loop cho module websocket để broadcast đồng bộ tức thời
-    try:
-        set_main_loop(asyncio.get_running_loop())
-    except Exception as e:
-        logger.warning(f"Không thể thiết lập main loop cho websocket: {e}")
-
-    # Bật scheduler giám sát quá hạn
-    start_scheduler()
-
-    # Tạo trước audio chạy ngầm — GIỮ tham chiếu để task không bị garbage collect
-    precache_task = asyncio.create_task(precache_essential_audio())
-
+    """Validate the deployed schema before any database worker starts."""
+    report = schema_readiness()
+    app.state.schema_ready = report["ready"]
+    app.state.medication_ready = False
+    app.state.startup_error = None if report["ready"] else "schema_mismatch"
+    scheduler_started = False
+    precache_task = None
+    if not report["ready"]:
+        logger.error("Database schema mismatch: missing=%s current=%s expected=%s",
+                     report["missing"], report["current_revision"], report["expected_revision"])
+    else:
+        if seed_sample_data() is False:
+            app.state.schema_ready = False
+            app.state.startup_error = "seed_failed"
+            logger.error("Sample data initialization failed; scheduler disabled")
+        elif not _medication_timezones_configured():
+            app.state.startup_error = "patient_timezone_unconfigured"
+            logger.error("Medication timezone configuration incomplete; scheduler disabled")
+        else:
+            app.state.medication_ready = True
+            try:
+                set_main_loop(asyncio.get_running_loop())
+                start_scheduler()
+                scheduler_started = True
+                precache_task = asyncio.create_task(precache_essential_audio())
+            except Exception:
+                app.state.schema_ready = False
+                app.state.startup_error = "scheduler_start_failed"
+                logger.exception("Scheduler initialization failed")
+                if scheduler_started:
+                    shutdown_scheduler()
+                    scheduler_started = False
     try:
         yield
     finally:
-        precache_task.cancel()
-        try:
-            await precache_task
-        except asyncio.CancelledError:
-            pass
-        shutdown_scheduler()
-
+        if precache_task is not None:
+            precache_task.cancel()
+            try:
+                await precache_task
+            except asyncio.CancelledError:
+                pass
+        if scheduler_started:
+            shutdown_scheduler()
 
 app = FastAPI(
     title="MediGuard AI - Medication Management Assistant",
@@ -421,11 +450,19 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+@app.middleware("http")
+async def reject_requests_when_schema_unready(request, call_next):
+    if (not getattr(app.state, "schema_ready", True)
+            and request.url.path not in ("/api/ping", "/api/health", "/api/ready", "/health")):
+        from fastapi.responses import JSONResponse
+        return JSONResponse(status_code=503, content={"detail": "Database schema is not ready"})
+    return await call_next(request)
+
 # CORS Middleware — liệt kê origin cụ thể (không dùng "*" cùng allow_credentials=True)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_origin_regex=r"^https?://.*$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -448,15 +485,16 @@ app.include_router(devices_router)
 app.include_router(voice_router)
 app.include_router(zalo_router)
 app.include_router(symptoms_router)
+app.include_router(visit_shares_router)
 app.include_router(drugs_router)
 app.include_router(ai_router)
 app.include_router(calls_router)
 app.include_router(vision_router)
 app.include_router(websocket_router)
-app.include_router(webhooks.router, prefix="/api/v1", tags=["Clinical Telephony & Webhooks"])
-app.include_router(patients.router, prefix="/api/v1", tags=["Clinical Patients Follow-up"])
-app.include_router(triage_tickets.router, prefix="/api/v1", tags=["Clinical Triage Queue"])
-app.include_router(analytics.router, prefix="/api/v1", tags=["Clinical Analytics"])
+app.include_router(webhooks.router, prefix="/api/v1", tags=["Clinical Telephony & Webhooks"], dependencies=[Depends(require_clinical_demo)])
+app.include_router(patients.router, prefix="/api/v1", tags=["Clinical Patients Follow-up"], dependencies=[Depends(require_clinical_demo)])
+app.include_router(triage_tickets.router, prefix="/api/v1", tags=["Clinical Triage Queue"], dependencies=[Depends(require_clinical_demo)])
+app.include_router(analytics.router, prefix="/api/v1", tags=["Clinical Analytics"], dependencies=[Depends(require_clinical_demo)])
 
 
 
@@ -465,8 +503,17 @@ app.include_router(analytics.router, prefix="/api/v1", tags=["Clinical Analytics
 from fastapi import WebSocket, WebSocketDisconnect
 @app.websocket("/ws/triage")
 async def websocket_triage_endpoint(websocket: WebSocket):
-    await websocket.accept()
-    ticket_dispatcher.register_client(websocket)
+    token = websocket_token(websocket)
+    try:
+        with SessionLocal() as db:
+            user = user_from_token(token, db)
+            if user.role != Role.ADMIN or not clinical_demo_enabled():
+                raise HTTPException(403)
+    except HTTPException:
+        await websocket.close(code=1008)
+        return
+    await websocket.accept(subprotocol="mediguard" if "mediguard" in websocket.scope.get("subprotocols", []) else None)
+    ticket_dispatcher.register_client(websocket, token)
     try:
         while True:
             data = await websocket.receive_text()
@@ -485,6 +532,7 @@ def ping_instant():
     import time
     return {
         "status": "ok",
+        "probe": "liveness",
         "pong": True,
         "mode": "maxping",
         "timestamp": time.time(),
@@ -492,29 +540,24 @@ def ping_instant():
     }
 
 
+@app.get("/health", include_in_schema=False)
 @app.get("/api/health")
+@app.get("/api/ready")
 def health_check():
-    import time
-    from sqlalchemy import text
-    start = time.perf_counter()
-    db = SessionLocal()
-    db_ok = False
-    try:
-        db.execute(text("SELECT 1"))
-        db_ok = True
-    except Exception:
-        db_ok = False
-    finally:
-        db.close()
-    duration_ms = round((time.perf_counter() - start) * 1000, 2)
-    return {
-        "status": "healthy" if db_ok else "degraded",
-        "ping_ms": duration_ms,
-        "database": "connected" if db_ok else "disconnected",
+    from fastapi.responses import JSONResponse
+    report = schema_readiness()
+    medication_ready = getattr(app.state, "medication_ready", True)
+    ready = report["ready"] and getattr(app.state, "schema_ready", True) and medication_ready
+    payload = {
+        "status": "healthy" if ready else "degraded",
+        "database": "ready" if report["ready"] else "schema_mismatch",
+        "current_revision": report["current_revision"],
+        "expected_revision": report["expected_revision"],
+        "missing": report["missing"] + ([] if medication_ready else ["patient_timezone_unconfigured"]),
+        "startup_error": getattr(app.state, "startup_error", None),
         "active_ws_clients": len(ws_manager.active_connections),
-        "version": "1.0.0-maxping-ultra",
-        "service": "MediGuard AI Engine",
     }
+    return JSONResponse(status_code=200 if ready else 503, content=payload)
 
 
 @app.get("/")

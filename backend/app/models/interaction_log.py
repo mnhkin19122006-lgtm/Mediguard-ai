@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     Column, Integer, String, DateTime, ForeignKey, Text,
-    CheckConstraint, Index, DDL, event,
+    CheckConstraint, Index, DDL, event, text,
 )
 from sqlalchemy.orm import relationship, validates
 
@@ -20,8 +20,14 @@ class EventType:
     DEVICE_RECORDED = "device_recorded"          # Camera/cảm biến ghi nhận hành động với vỉ thuốc
     CAREGIVER_CONFIRMED = "caregiver_confirmed"  # Người thân đã kiểm tra và bấm xác nhận
     ALERT = "alert"                              # Cảnh báo quá hạn hoặc nguy cơ an toàn
+    CALL_COMPLETED = "call_completed"            # Cuộc gọi hoàn tất; không phải ACK uống thuốc
+    ALERT_SUPERSEDED = "alert_superseded"          # ACK đến trước khi cảnh báo chờ được gửi
+    ALERT_DELIVERED = "alert_delivered"            # Notifier đã chấp nhận cảnh báo
+    ALERT_SENDING = "alert_sending"                # Đã bắt đầu giao cho notifier
 
-    ALL = {REMINDER_SENT, USER_RESPONDED, DEVICE_RECORDED, CAREGIVER_CONFIRMED, ALERT}
+    OCCURRENCE_RECONCILED = "occurrence_reconciled"
+
+    ALL = {REMINDER_SENT, USER_RESPONDED, DEVICE_RECORDED, CAREGIVER_CONFIRMED, ALERT, CALL_COMPLETED, ALERT_SUPERSEDED, ALERT_DELIVERED, ALERT_SENDING, OCCURRENCE_RECONCILED}
 
 
 class CvStatus:
@@ -56,6 +62,18 @@ class InteractionLog(Base):
         ),
         # Truy vấn dòng thời gian của một người cao tuổi
         Index("ix_logs_elder_timestamp", "elder_id", "timestamp"),
+        # F10: truy vấn sự kiện của một cữ trong khoảng thời gian (get_schedules_with_status)
+        Index("ix_logs_schedule_timestamp", "schedule_id", "timestamp"),
+        # F10: kiểm tra ACK trùng lặp trong ngày (elder_respond prior_ack)
+        Index("ix_logs_schedule_event_timestamp", "schedule_id", "event_type", "timestamp"),
+        # F10: lấy alert đang chờ giao (elder_respond pending_alerts)
+        Index("ix_logs_schedule_event_device_timestamp", "schedule_id", "event_type", "device_action", "timestamp"),
+        Index("uq_explicit_ack_schedule_day", "schedule_id", text("date(timestamp)"),
+              unique=True, sqlite_where=text("device_action = 'USER_INTAKE_CONFIRM'"))
+              .ddl_if(dialect="sqlite"),
+        Index("uq_alert_lifecycle_event", "event_type", "response_content", unique=True,
+              sqlite_where=text("event_type IN ('alert_sending', 'alert_delivered', 'alert_superseded')"))
+              .ddl_if(dialect="sqlite"),
     )
 
     id = Column(Integer, primary_key=True, index=True)

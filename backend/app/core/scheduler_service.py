@@ -1,176 +1,276 @@
-"""
-MediGuard AI - Scheduler Service (Hệ thống lập lịch & Giám sát an toàn)
-1. Tự động kích hoạt thông báo nhắc thuốc theo giờ đã định.
-2. Bộ giám sát quá hạn (Timeout Watcher): Nếu sau NO_RESPONSE_MINUTES mà bác chưa
-   bấm phản hồi thì tự động gửi cảnh báo khẩn cấp cho người thân qua Telegram.
-"""
 
 from apscheduler.schedulers.background import BackgroundScheduler
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import asyncio
 import logging
 from app.config import NO_RESPONSE_MINUTES
 from app.database import SessionLocal
 from app.models.schedule import Schedule
 from app.models.interaction_log import InteractionLog
+from app.models.occurrence import MedicationOccurrence, OccurrenceStatus
+from app.models.delivery import ReminderDelivery, DeliveryStatus
+from app.models.user import User, Role
 from app.core.notifier import send_telegram_alert
+from app.core.occurrence_lock import begin_occurrence_write
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from app.api import websocket as websocket_api
+from app.services.occurrence_service import ensure_rolling_occurrences
+from app.services.emergency_delivery import recover_pending
+from app.services.medication_time import patient_zone, patient_today, local_day_bounds_utc, local_to_utc
 
 logger = logging.getLogger(__name__)
 scheduler = BackgroundScheduler()
 
-def check_unresponsive_elders():
-    """
-    Watcher chạy định kỳ mỗi phút:
-    Tìm các lời nhắc đã phát > NO_RESPONSE_MINUTES mà người cao tuổi chưa có phản hồi.
-    """
+def _get_utc_now():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _new_session():
     db = SessionLocal()
+    # Some callers inject a session factory; always work with a Session instance.
+    return db() if callable(db) and not hasattr(db, "query") else db
+
+def reconcile_all_occurrences():
+    """
+    Reconciliation job: Đảm bảo tất cả người cao tuổi đều có occurrence cho ngày hôm nay.
+    Chạy khi khởi động và định kỳ.
+    """
+    db = _new_session()
     try:
-        cutoff_time = datetime.utcnow() - timedelta(minutes=NO_RESPONSE_MINUTES)
-        
-        # 1. Lấy tất cả sự kiện 'reminder_sent' đã phát trước thời điểm cutoff
-        recent_reminders = db.query(InteractionLog).filter(
-            InteractionLog.event_type == "reminder_sent",
-            InteractionLog.timestamp <= cutoff_time,
-            InteractionLog.timestamp >= datetime.utcnow() - timedelta(hours=3) # Trong vòng 3 tiếng gần nhất
-        ).all()
-
-        for reminder in recent_reminders:
-            # 2. Kiểm tra xem sau lần nhắc này đã có user_responded hoặc caregiver_confirmed chưa
-            has_response = db.query(InteractionLog).filter(
-                InteractionLog.schedule_id == reminder.schedule_id,
-                InteractionLog.event_type.in_(["user_responded", "caregiver_confirmed"]),
-                InteractionLog.timestamp >= reminder.timestamp
-            ).first()
-
-            if not has_response:
-                # 3. Kiểm tra xem hệ thống đã gửi cảnh báo 'alert' cho cữ này chưa (tránh spam)
-                alert_already_sent = db.query(InteractionLog).filter(
-                    InteractionLog.schedule_id == reminder.schedule_id,
-                    InteractionLog.event_type == "alert",
-                    InteractionLog.timestamp >= reminder.timestamp
-                ).first()
-
-                if not alert_already_sent:
-                    # Ghi nhận sự kiện cảnh báo bất biến vào DB
-                    alert_log = InteractionLog(
-                        schedule_id=reminder.schedule_id,
-                        elder_id=reminder.elder_id,
-                        event_type="alert",
-                        notes=f"Cảnh báo: Đã quá {NO_RESPONSE_MINUTES} phút kể từ lời nhắc mà bác chưa phản hồi.",
-                        timestamp=datetime.utcnow()
-                    )
-                    db.add(alert_log)
-                    db.commit()
-
-                    msg = (
-                        f"⚠️ <b>NGƯỜI THÂN CHƯA PHẢN HỒI LỊCH THUỐC!</b>\n"
-                        f"• Thời điểm nhắc: {reminder.timestamp.strftime('%H:%M:%S')}\n"
-                        f"• Thời gian chờ: Đã hơn {NO_RESPONSE_MINUTES} phút\n"
-                        f"• Trạng thái: Chưa nhận được phản hồi qua màn hình Kiosk.\n"
-                        f"👉 <i>Đề nghị gia đình chủ động gọi điện kiểm tra sức khỏe của bác!</i>"
-                    )
-                    # Chạy gửi telegram không chặn
-                    try:
-                        asyncio.run(send_telegram_alert(msg))
-                    except Exception as ex:
-                        logger.error(f"Lỗi gửi cảnh báo telegram trong watcher: {ex}")
-
+        elders = db.query(User).filter(User.role == Role.ELDER, User.is_active == True).all()
+        for elder in elders:
+            try:
+                ensure_rolling_occurrences(db, elder.id)
+            except ValueError as exc:
+                db.rollback()
+                logger.error("Occurrence reconciliation skipped elder_id=%s: %s", elder.id, exc)
+        db.commit()
+        logger.info("[Scheduler] Reconciliation completed for all elders.")
     except Exception as e:
-        logger.error(f"Lỗi trong check_unresponsive_elders: {e}")
+        logger.error(f"Error during occurrence reconciliation: {e}")
     finally:
         db.close()
 
-
-def check_and_trigger_scheduled_ai_calls():
+def dispatch_reminders():
     """
-    Tự động gọi điện hỏi thăm bệnh nhân theo lịch:
-    Chạy định kỳ mỗi phút, đối chiếu target_time của cữ thuốc với giờ hiện tại.
-    Nếu khớp giờ và hôm nay chưa gọi, hệ thống tự động phát tín hiệu cuộc gọi AI.
+    Automatic Reminder Dispatcher:
+    1. Finds pending occurrences that are due.
+    2. Claims them as TRIGGERED.
+    3. Broadcasts 'incoming_call' to Kiosk.
     """
-    from datetime import date
-    from app.models.user import User
-    from app.models.medication import Medication
-    from app.models.call_report import AICallReport
-    from app.core.call_ai_service import DEFAULT_APPROVED_QUESTIONS
-    from app.api.websocket import broadcast_sync
-
-    db = SessionLocal()
+    db = _new_session()
     try:
-        now_time = datetime.now().strftime("%H:%M")
-        today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        now = _get_utc_now()
 
-        # Tìm các lịch cữ thuốc khớp giờ hiện tại
-        matching_schedules = db.query(Schedule).filter(
-            Schedule.target_time == now_time,
-            Schedule.is_active == True
+        # A newly created active schedule may not have been reconciled yet.
+        missing = db.query(Schedule).filter(Schedule.is_active.is_(True)).all()
+        elders_to_reconcile = set()
+        for schedule in missing:
+            exists = db.query(MedicationOccurrence.id).filter(
+                MedicationOccurrence.schedule_id == schedule.id
+            ).first()
+            if not exists:
+                elders_to_reconcile.add(schedule.elder_id)
+        for elder_id in elders_to_reconcile:
+            try:
+                ensure_rolling_occurrences(db, elder_id)
+            except ValueError as exc:
+                db.rollback()
+                logger.error("Reminder reconciliation skipped elder_id=%s: %s", elder_id, exc)
+        db.commit()
+
+        # 1. Catch-up Logic: Find all PENDING occurrences that are overdue
+        # We define a "safe" window for catch-up (e.g., last 24 hours) to avoid flood
+        catch_up_limit = now - timedelta(hours=24)
+
+        pending_due = db.query(MedicationOccurrence).join(
+            Schedule, MedicationOccurrence.schedule_id == Schedule.id
+        ).filter(
+            MedicationOccurrence.status == OccurrenceStatus.PENDING,
+            MedicationOccurrence.timezone_verified.is_(True),
+            Schedule.is_active.is_(True),
+            MedicationOccurrence.scheduled_at_utc <= now,
+            MedicationOccurrence.scheduled_at_utc >= catch_up_limit
         ).all()
 
-        for sch in matching_schedules:
-            # Kiểm tra xem hôm nay đã có cuộc gọi cho cữ này chưa
-            already_called = db.query(AICallReport).filter(
-                AICallReport.elder_id == sch.elder_id,
-                AICallReport.schedule_id == sch.id,
-                AICallReport.call_time >= today_start
-            ).first()
+        for occ in pending_due:
+            try:
+                begin_occurrence_write(db)
 
-            if not already_called:
-                elder = db.query(User).filter(User.id == sch.elder_id).first()
-                if not elder:
+                current_occ = db.query(MedicationOccurrence).filter_by(id=occ.id).with_for_update().first()
+                if not current_occ or current_occ.status != OccurrenceStatus.PENDING or not current_occ.timezone_verified:
+                    db.rollback()
+                    continue
+                schedule_active = db.query(Schedule.is_active).filter_by(id=current_occ.schedule_id).scalar()
+                if not schedule_active:
+                    db.rollback()
                     continue
 
-                meds = db.query(Medication).filter(
-                    Medication.elder_id == sch.elder_id,
-                    Medication.time_period == sch.time_period,
-                    Medication.is_active == True
-                ).all()
-                med_names = [m.name for m in meds]
+                current_occ.status = OccurrenceStatus.TRIGGERED
+                current_occ.triggered_at = _get_utc_now()
+                delivery = ReminderDelivery(occurrence_id=current_occ.id, status=DeliveryStatus.PENDING)
+                db.add(delivery)
+                db.commit()
 
-                # Chuẩn bị câu hỏi duyệt cá nhân hóa
-                custom_questions = []
-                for q in DEFAULT_APPROVED_QUESTIONS:
-                    q_c = dict(q)
-                    if q["id"] == "q1_adherence":
-                        med_str = ", ".join(med_names) if med_names else "thuốc chỉ định"
-                        q_c["question"] = (
-                            f"Kính chào {elder.full_name}! Cháu là Trợ lý Y tế AI gọi thăm sức khỏe Bác theo lịch cữ {sch.time_period}. "
-                            f"Các loại thuốc gồm {med_str}, Bác đã uống đầy đủ chưa ạ?"
-                        )
-                    custom_questions.append(q_c)
+                sch = db.query(Schedule).get(current_occ.schedule_id)
+                if not sch:
+                    continue
 
-                # Phát tín hiệu cuộc gọi tự động đến Kiosk của bệnh nhân
-                call_payload = {
-                    "elder_id": elder.id,
-                    "elder_name": elder.full_name,
-                    "elder_phone": elder.phone_number or "0901234567",
+                payload = {
+                    "delivery_id": delivery.id,
+                    "elder_id": current_occ.elder_id,
                     "schedule_id": sch.id,
                     "scheduled_time": sch.target_time,
                     "time_period": sch.time_period,
-                    "medications": med_names,
-                    "approved_questions": custom_questions,
-                    "timestamp": datetime.utcnow().isoformat(),
-                    "call_type": "TỰ ĐỘNG THEO LỊCH",
+                    "timestamp": _get_utc_now().isoformat(),
+                    "call_type": "AUTOMATIC_REMINDER",
                 }
 
-                broadcast_sync("incoming_call", call_payload)
-                logger.info(f"[Scheduler] Đã kích hoạt cuộc gọi AI tự động tới {elder.full_name} lúc {now_time}")
+                websocket_api.broadcast_sync("incoming_call", payload)
+                logger.info(f"[Dispatcher] Triggered reminder for Elder {current_occ.elder_id}, Schedule {sch.id}")
+
+            except OperationalError as ex:
+                db.rollback()
+                logger.warning(f"SQLite busy during dispatch for occurrence {occ.id}: {ex}")
+            except Exception as e:
+                db.rollback()
+                logger.error(f"Error dispatching occurrence {occ.id}: {e}")
+
     except Exception as e:
-        logger.error(f"Lỗi trong check_and_trigger_scheduled_ai_calls: {e}")
+        logger.error(f"Critical error in dispatch_reminders: {e}")
     finally:
         db.close()
 
 
-def start_scheduler():
-    """
-    Khởi động Scheduler chạy nền.
-    """
-    if not scheduler.running:
-        scheduler.add_job(check_unresponsive_elders, 'interval', minutes=1, id="unresponsive_watcher")
-        scheduler.add_job(check_and_trigger_scheduled_ai_calls, 'interval', minutes=1, id="ai_calls_scheduler")
-        scheduler.start()
-        logger.info("Scheduler Service đã khởi chạy thành công với tính năng Gọi Tự Động AI.")
+def retry_unacknowledged_deliveries():
+    """Resend due reminder events until the elder client acknowledges receipt."""
+    if not websocket_api.manager.active_connections:
+        return
+    db = _new_session()
+    try:
+        now = _get_utc_now()
+        pending = db.query(ReminderDelivery, MedicationOccurrence, Schedule).join(
+            MedicationOccurrence, ReminderDelivery.occurrence_id == MedicationOccurrence.id
+        ).join(Schedule, MedicationOccurrence.schedule_id == Schedule.id).filter(
+            ReminderDelivery.status.in_([DeliveryStatus.PENDING, DeliveryStatus.SENDING]),
+            MedicationOccurrence.status == OccurrenceStatus.TRIGGERED,
+            MedicationOccurrence.timezone_verified.is_(True),
+            Schedule.is_active.is_(True),
+            MedicationOccurrence.scheduled_at_utc >= now - timedelta(hours=24),
+            (ReminderDelivery.last_attempt_at.is_(None)) |
+            (ReminderDelivery.last_attempt_at <= now - timedelta(minutes=1)),
+        ).all()
+        delivery_ids = [delivery.id for delivery, _, _ in pending]
+        db.commit()
+        for delivery_id in delivery_ids:
+            begin_occurrence_write(db)
+            delivery = db.query(ReminderDelivery).filter_by(id=delivery_id).with_for_update().first()
+            occurrence = (db.query(MedicationOccurrence).filter_by(id=delivery.occurrence_id)
+                          .with_for_update().first()) if delivery else None
+            schedule = db.query(Schedule).filter_by(id=occurrence.schedule_id).first() if occurrence else None
+            if (not delivery or not occurrence or not schedule or not schedule.is_active or
+                delivery.status not in (DeliveryStatus.PENDING, DeliveryStatus.SENDING) or
+                occurrence.status != OccurrenceStatus.TRIGGERED or not occurrence.timezone_verified):
+                db.rollback()
+                continue
+            delivery.status = DeliveryStatus.SENDING
+            delivery.last_attempt_at = now
+            delivery.retry_count += 1
+            websocket_api.broadcast_sync("incoming_call", {
+                "delivery_id": delivery.id, "elder_id": occurrence.elder_id,
+                "schedule_id": schedule.id, "scheduled_time": schedule.target_time,
+                "time_period": schedule.time_period, "call_type": "AUTOMATIC_REMINDER",
+            })
+            db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Could not retry reminder deliveries")
+    finally:
+        db.close()
 
+def check_unresponsive_elders():
+    """Enqueue eligible occurrence alerts and drain due retry work."""
+    from app.services.missed_dose_delivery import scan_and_recover
+    scan_and_recover(session_factory=lambda: _new_session(), now=_get_utc_now(),
+                     no_response_minutes=NO_RESPONSE_MINUTES, sender=send_telegram_alert)
+
+
+def _check_legacy_reminder_logs():
+    """Compatibility entry point for verified occurrence linked reminders."""
+    from app.services.missed_dose_delivery import scan_legacy, recover_pending as recover_missed
+    now = _get_utc_now()
+    scan_legacy(session_factory=lambda: _new_session(), now=now,
+                no_response_minutes=NO_RESPONSE_MINUTES)
+    recover_missed(session_factory=lambda: _new_session(), now=now, sender=send_telegram_alert)
+
+def check_and_trigger_scheduled_ai_calls():
+    """Compatibility path for schedules created before occurrence records existed."""
+    db = _new_session()
+    try:
+        now = _get_utc_now()
+        for schedule in db.query(Schedule).filter(Schedule.is_active.is_(True)).all():
+            try:
+                elder = db.query(User).filter_by(id=schedule.elder_id).first()
+                local_day = patient_today(elder, now)
+                day_start, day_end = local_day_bounds_utc(local_day, patient_zone(elder))
+                due = local_to_utc(local_day, schedule.target_time, patient_zone(elder))
+                if due > now:
+                    continue
+                db.commit()
+                begin_occurrence_write(db)
+                unverified = db.query(MedicationOccurrence.id).filter(
+                    MedicationOccurrence.schedule_id == schedule.id,
+                    MedicationOccurrence.timezone_verified.is_(False),
+                    MedicationOccurrence.status.in_([OccurrenceStatus.PENDING, OccurrenceStatus.TRIGGERED]),
+                    MedicationOccurrence.scheduled_at_utc >= day_start - timedelta(days=1),
+                    MedicationOccurrence.scheduled_at_utc < day_end + timedelta(days=1),
+                ).first()
+                if unverified:
+                    logger.warning("Legacy medication occurrence needs review for schedule_id=%s", schedule.id)
+                    db.rollback()
+                    continue
+                prior = db.query(InteractionLog.id).filter(
+                    InteractionLog.schedule_id == schedule.id,
+                    InteractionLog.event_type.in_(["reminder_sent", "user_responded"]),
+                    InteractionLog.timestamp >= day_start,
+                    InteractionLog.timestamp < day_end,
+                ).first()
+                if prior:
+                    db.rollback()
+                    continue
+                db.add(InteractionLog(
+                    schedule_id=schedule.id, elder_id=schedule.elder_id,
+                    event_type="reminder_sent", timestamp=now,
+                ))
+                db.commit()
+                websocket_api.broadcast_sync("incoming_call", {
+                    "elder_id": schedule.elder_id, "schedule_id": schedule.id,
+                    "time_period": schedule.time_period, "scheduled_time": schedule.target_time,
+                    "call_type": "AUTOMATIC_REMINDER", "timestamp": now.isoformat(),
+                })
+            except OperationalError as exc:
+                db.rollback()
+                logger.warning("Không thể phát lịch: %s", type(exc).__name__)
+    finally:
+        db.close()
+
+def start_scheduler():
+    if not scheduler.running:
+        reconcile_all_occurrences()
+        scheduler.add_job(recover_pending, 'interval', seconds=30, id="emergency_delivery_recovery",
+                          max_instances=1, coalesce=True)
+        scheduler.add_job(recover_pending, 'date', id="emergency_delivery_startup")
+        from app.services.missed_dose_delivery import recover_pending as recover_missed
+        scheduler.add_job(recover_missed, 'interval', seconds=30, id="missed_dose_recovery",
+                          max_instances=1, coalesce=True)
+        scheduler.add_job(recover_missed, 'date', id="missed_dose_startup")
+        scheduler.add_job(reconcile_all_occurrences, 'interval', hours=1, id="occurrence_reconciler")
+        scheduler.add_job(dispatch_reminders, 'interval', minutes=1, id="reminder_dispatcher")
+        scheduler.add_job(retry_unacknowledged_deliveries, 'interval', minutes=1, id="reminder_delivery_retry")
+        scheduler.add_job(check_unresponsive_elders, 'interval', minutes=1, id="unresponsive_watcher")
+        scheduler.start()
+        logger.info("Scheduler Service started with Automatic Reminder Dispatcher.")
 
 def shutdown_scheduler():
     if scheduler.running:
         scheduler.shutdown(wait=False)
-

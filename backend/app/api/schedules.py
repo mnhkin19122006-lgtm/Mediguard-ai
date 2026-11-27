@@ -1,7 +1,8 @@
 from typing import Optional, List
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status, UploadFile, File, Query
+import logging
 from sqlalchemy.orm import Session
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from pathlib import Path
 import shutil
 import uuid
@@ -12,7 +13,9 @@ from app.models.schedule import Schedule
 from app.models.medication import Medication
 from app.models.user import User, Role
 from app.models.interaction_log import InteractionLog
-from app.schemas.schedule import ScheduleCreate, ScheduleResponse, ElderRespondRequest
+from app.models.occurrence import MedicationOccurrence, OccurrenceStatus
+from app.models.delivery import ReminderDelivery, DeliveryStatus
+from app.schemas.schedule import ScheduleCreate, ScheduleResponse, ScheduleUpdate, ElderRespondRequest
 from app.voice.tts_service import (
     generate_reminder_speech,
     generate_confirmation_speech,
@@ -23,8 +26,20 @@ from app.core.notifier import send_telegram_alert
 from app.core.zalo_service import zalo_service
 from app.api.websocket import broadcast_sync
 from app.core.security import get_current_user, require_elder_access
+from app.services.occurrence_service import ensure_rolling_occurrences, synchronize_occurrences_for_schedule_change
+from app.services.medication_time import patient_zone, patient_today, local_day_bounds_utc
+from app.core.occurrence_lock import begin_occurrence_write
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 router = APIRouter(prefix="/api/schedules", tags=["Schedules"])
+logger = logging.getLogger(__name__)
+
+
+async def _send_alert_after_response(message: str) -> None:
+    try:
+        await send_telegram_alert(message)
+    except Exception as exc:
+        logger.error("Không thể gửi cảnh báo Telegram: %s", type(exc).__name__)
 
 @router.get("/")
 def get_schedules_with_status(
@@ -65,7 +80,6 @@ def get_schedules_with_status(
         )
 
     schedules = query.all()
-    today_str = date.today().isoformat()
     result = []
 
     for sch in schedules:
@@ -77,13 +91,27 @@ def get_schedules_with_status(
         ).all()
 
         # Kiểm tra các sự kiện độc lập trong ngày hôm nay
-        start_of_day = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        elder = db.query(User).filter_by(id=sch.elder_id).first()
+        try:
+            start_of_day, end_of_day = local_day_bounds_utc(patient_today(elder), patient_zone(elder))
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="Cần xác minh múi giờ của người cao tuổi trước khi xem trạng thái lịch thuốc trong ngày",
+            ) from exc
         logs = db.query(InteractionLog).filter(
             InteractionLog.schedule_id == sch.id,
-            InteractionLog.timestamp >= start_of_day
+            InteractionLog.timestamp >= start_of_day,
+            InteractionLog.timestamp < end_of_day,
         ).all()
 
-        user_responded = any(l.event_type == "user_responded" for l in logs)
+        # Only the explicit HEARD action is an intake ACK. UNSURE/HELP and
+        # historical conversation logs are not proof that medication was taken.
+        user_responded = any(
+            l.event_type == "user_responded" and
+            (l.device_action == "USER_INTAKE_CONFIRM" or l.response_content == "Đã nghe nhắc và uống thuốc")
+            for l in logs
+        )
         device_recorded = any(l.event_type == "device_recorded" for l in logs)
         caregiver_confirmed = any(l.event_type == "caregiver_confirmed" for l in logs)
 
@@ -226,9 +254,18 @@ def create_schedule(
         verified_at=datetime.utcnow(),
         is_active=sch_in.is_active
     )
+    elder = db.query(User).filter_by(id=sch_in.elder_id).first()
+    try:
+        patient_zone(elder)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     db.add(db_sch)
     db.commit()
     db.refresh(db_sch)
+
+    # [CRITICAL FIX]: Sinh occurrence tự động khi tạo lịch mới
+    ensure_rolling_occurrences(db, db_sch.elder_id)
+
     broadcast_sync("schedule_updated", {"schedule_id": db_sch.id, "action": "created"})
     return db_sch
 
@@ -283,6 +320,7 @@ async def trigger_schedule_reminder(
 async def elder_respond(
     schedule_id: int,
     req: ElderRespondRequest,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -292,11 +330,26 @@ async def elder_respond(
     - UNSURE: Chưa chắc chắn -> Trấn an, chuyển người nhà kiểm tra.
     - HELP: Cần trợ giúp khẩn cấp -> Gửi Telegram báo động.
     """
+    if req.response_type.upper() == "HEARD":
+        try:
+            begin_occurrence_write(db)
+        except SQLAlchemyError:
+            db.rollback()
+            raise HTTPException(status_code=503, detail="Chưa lưu được xác nhận, vui lòng thử lại")
+
     sch = db.query(Schedule).filter(Schedule.id == schedule_id).first()
     if not sch:
         raise HTTPException(status_code=404, detail="Không tìm thấy lịch")
 
     require_elder_access(sch.elder_id, current_user)
+
+    if not sch.is_active:
+        raise HTTPException(status_code=409, detail="Cữ thuốc không còn hoạt động")
+
+    if req.response_type.upper() == "HEARD" and (
+        current_user.role != Role.ELDER or current_user.id != sch.elder_id
+    ):
+        raise HTTPException(status_code=403, detail="Chỉ người cao tuổi sở hữu cữ thuốc được xác nhận đã uống")
 
     meds = db.query(Medication).filter(
         Medication.elder_id == sch.elder_id,
@@ -306,21 +359,76 @@ async def elder_respond(
     med_names = [m.name for m in meds]
 
     if req.response_type.upper() == "HEARD":
-        # 1. Sinh audio đọc to tên thuốc
-        audio_file, speech_text = await generate_confirmation_speech("Bác", sch.time_period, med_names)
+        # A Schedule recurs daily; its UTC-day log is the current occurrence.
+        # Keep the legacy HEARD marker in the lookup for old confirmations.
+        elder = db.query(User).filter_by(id=sch.elder_id).first()
+        day_start, day_end = local_day_bounds_utc(patient_today(elder), patient_zone(elder))
+        prior_ack = db.query(InteractionLog).filter(
+            InteractionLog.schedule_id == sch.id,
+            InteractionLog.elder_id == sch.elder_id,
+            InteractionLog.event_type == "user_responded",
+            InteractionLog.timestamp >= day_start,
+            InteractionLog.timestamp < day_end,
+            InteractionLog.response_content == "Đã nghe nhắc và uống thuốc",
+        ).first()
+        if prior_ack:
+            raise HTTPException(status_code=409, detail="Cữ thuốc hôm nay đã được xác nhận")
 
-        # 2. Ghi nhận sự kiện user_responded (Người cao tuổi phản hồi, KHÔNG gộp với device_recorded)
+        occurrence = db.query(MedicationOccurrence).filter(
+            MedicationOccurrence.schedule_id == sch.id,
+            MedicationOccurrence.elder_id == sch.elder_id,
+            MedicationOccurrence.scheduled_at_utc >= day_start,
+            MedicationOccurrence.scheduled_at_utc < day_end,
+            MedicationOccurrence.status.in_([OccurrenceStatus.PENDING, OccurrenceStatus.TRIGGERED]),
+        ).order_by(MedicationOccurrence.scheduled_at_utc.desc()).with_for_update().first()
+        if occurrence:
+            occurrence.status = OccurrenceStatus.ACKNOWLEDGED
+            occurrence.acknowledged_at = datetime.utcnow()
+            from app.services.missed_dose_delivery import acknowledge_occurrence
+            acknowledge_occurrence(db, occurrence.id)
+            delivery = db.query(ReminderDelivery).filter_by(occurrence_id=occurrence.id).first()
+            if delivery and delivery.status in (DeliveryStatus.PENDING, DeliveryStatus.SENDING):
+                delivery.status = DeliveryStatus.SUPERSEDED
+
+        # Store the ACK while holding the short SQLite write transaction.
         log1 = InteractionLog(
             schedule_id=sch.id,
             elder_id=sch.elder_id,
             event_type="user_responded",
             response_content="Đã nghe nhắc và uống thuốc",
-            audio_url=f"/storage/audio_cache/{audio_file}" if audio_file else None,
+            device_action="USER_INTAKE_CONFIRM",
+            audio_url=None,
             notes=f"Đã ghi nhận các thuốc: {', '.join(med_names)}",
             timestamp=datetime.utcnow()
         )
         db.add(log1)
-        db.commit()
+        pending_alerts = db.query(InteractionLog).filter(
+            InteractionLog.schedule_id == sch.id,
+            InteractionLog.event_type == "alert",
+            InteractionLog.device_action == "UNRESPONSIVE_ALERT",
+            InteractionLog.timestamp >= day_start,
+        ).all()
+        for pending in pending_alerts:
+            delivery_event = db.query(InteractionLog).filter(
+                InteractionLog.schedule_id == sch.id,
+                InteractionLog.response_content == str(pending.id),
+                InteractionLog.event_type.in_(["alert_sending", "alert_delivered", "alert_superseded"]),
+            ).first()
+            if delivery_event is None:
+                db.add(InteractionLog(
+                    schedule_id=sch.id, elder_id=sch.elder_id,
+                    event_type="alert_superseded", response_content=str(pending.id),
+                    notes="ACK committed before pending alert delivery",
+                    timestamp=datetime.utcnow(),
+                ))
+        try:
+            db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+            raise HTTPException(status_code=503, detail="Chưa lưu được xác nhận, vui lòng thử lại")
+
+        # Audio and notifications run after commit, outside the database lock.
+        audio_file, speech_text = await generate_confirmation_speech("Bác", sch.time_period, med_names)
 
         broadcast_sync("elder_responded", {
             "schedule_id": sch.id,
@@ -349,12 +457,12 @@ async def elder_respond(
                 time_period=sch.time_period,
                 target_time=sch.target_time,
                 medications=med_names,
-                captured_image_url=ref_img_url,
+                captured_image_url=None,
                 reference_image_url=ref_img_url,
-                cv_status="MATCHED",
-                confidence_score=0.96,
-                elder_speech=req.speech_text or "Dạ, Bác đã uống xong thuốc rồi con nhé!",
-                notes=f"Zero-Touch: Bác đã xác nhận bằng giọng nói. Cữ {sch.time_period} ({', '.join(med_names)})"
+                cv_status="UNVERIFIED",
+                confidence_score=0,
+                elder_speech=req.speech_text or "",
+                notes=f"Người cao tuổi đã xác nhận cữ thuốc trong MediGuard. Cữ {sch.time_period} ({', '.join(med_names)}); chưa có kết quả đối chiếu ảnh."
             )
         except Exception:
             pass
@@ -389,7 +497,7 @@ async def elder_respond(
         })
 
         # Báo Telegram cho người nhà
-        await send_telegram_alert(
+        background_tasks.add_task(_send_alert_after_response,
             f"ℹ️ <b>BÁC BÁO CHƯA CHẮC CHẮN VỀ THUỐC</b>\n"
             f"Cữ thuốc: {sch.time_period} ({sch.target_time})\n"
             f"Đề nghị người chăm sóc kiểm tra lại khay thuốc giúp bác."
@@ -423,7 +531,7 @@ async def elder_respond(
         })
 
         # Báo động đỏ Telegram
-        await send_telegram_alert(
+        background_tasks.add_task(_send_alert_after_response,
             f"🚨 <b>KHẨN CẤP: BÁC YÊU CẦU TRỢ GIÚP TỪ MÀN HÌNH KIOSK!</b>\n"
             f"Thời điểm: {datetime.now().strftime('%H:%M:%S')}\n"
             f"Gia đình hãy gọi điện cho bác ngay lập tức!"
@@ -435,3 +543,126 @@ async def elder_respond(
             "speech_text": speech_text,
             "audio_url": f"/storage/audio_cache/{audio_file}" if audio_file else None
         }
+
+
+@router.put("/{schedule_id}")
+def update_schedule(
+    schedule_id: int,
+    sch_update: ScheduleUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Cập nhật khung giờ hoặc thông tin lịch uống thuốc.
+    Chỉ Người chăm sóc hoặc Quản trị viên mới có quyền cập nhật.
+    """
+    if current_user.role == Role.ELDER:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Người cao tuổi không có quyền chỉnh sửa lịch uống thuốc."
+        )
+
+    sch = db.query(Schedule).filter(Schedule.id == schedule_id).first()
+    if not sch:
+        raise HTTPException(status_code=404, detail="Không tìm thấy lịch nhắc thuốc")
+
+    require_elder_access(sch.elder_id, current_user)
+
+    old_period = sch.time_period
+    # 1. Nếu thay đổi time_period (Sáng/Trưa/Tối), kiểm tra trùng với lịch khác cùng elder
+    if sch_update.time_period and sch_update.time_period.strip().capitalize() != sch.time_period:
+        new_period = sch_update.time_period.strip().capitalize()
+        conflict = db.query(Schedule).filter(
+            Schedule.elder_id == sch.elder_id,
+            Schedule.time_period == new_period,
+            Schedule.is_active == True,
+            Schedule.id != sch.id
+        ).first()
+        if conflict:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Đã tồn tại lịch nhắc cho buổi '{new_period}' của người thân này"
+            )
+        sch.time_period = new_period
+        # Cập nhật time_period cho các thuốc thuộc cữ cũ sang cữ mới
+        db.query(Medication).filter(
+            Medication.elder_id == sch.elder_id,
+            Medication.time_period == old_period,
+            Medication.is_active == True
+        ).update({"time_period": new_period})
+
+    if sch_update.target_time:
+        sch.target_time = sch_update.target_time
+    if sch_update.notes is not None:
+        sch.notes = sch_update.notes
+    if sch_update.compartment_number is not None:
+        sch.compartment_number = sch_update.compartment_number
+    if sch_update.is_active is not None:
+        sch.is_active = sch_update.is_active
+
+    sch.verified_by = current_user.id
+    sch.verified_at = datetime.utcnow()
+
+    # Đồng bộ occurrences
+    synchronize_occurrences_for_schedule_change(db, sch.id)
+    ensure_rolling_occurrences(db, sch.elder_id)
+
+    db.commit()
+    db.refresh(sch)
+
+    broadcast_sync("schedule_updated", {
+        "schedule_id": sch.id,
+        "action": "updated",
+        "time_period": sch.time_period,
+        "target_time": sch.target_time
+    })
+
+    return {
+        "success": True,
+        "id": sch.id,
+        "elder_id": sch.elder_id,
+        "time_period": sch.time_period,
+        "target_time": sch.target_time,
+        "notes": sch.notes,
+        "compartment_number": sch.compartment_number,
+        "is_active": sch.is_active
+    }
+
+
+@router.delete("/{schedule_id}")
+def delete_schedule(
+    schedule_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Xóa lịch uống thuốc (vô hiệu hóa an toàn và hủy các lượt nhắc tương lai).
+    """
+    if current_user.role == Role.ELDER:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Người cao tuổi không có quyền xóa lịch uống thuốc."
+        )
+
+    sch = db.query(Schedule).filter(Schedule.id == schedule_id).first()
+    if not sch:
+        raise HTTPException(status_code=404, detail="Không tìm thấy lịch nhắc thuốc")
+
+    require_elder_access(sch.elder_id, current_user)
+
+    # 1. Hủy các lượt occurrence tương lai
+    sch.is_active = False
+    synchronize_occurrences_for_schedule_change(db, sch.id)
+
+    # 2. Đổi time_period để tránh xung đột UniqueConstraint nếu sau này tạo lại cùng buổi
+    ts = int(datetime.utcnow().timestamp())
+    sch.time_period = f"{sch.time_period}_deleted_{ts}"
+
+    db.commit()
+
+    broadcast_sync("schedule_updated", {
+        "schedule_id": schedule_id,
+        "action": "deleted"
+    })
+
+    return {"success": True, "message": "Đã xóa lịch nhắc thuốc thành công"}

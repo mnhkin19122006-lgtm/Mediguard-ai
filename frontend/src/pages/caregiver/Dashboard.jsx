@@ -15,7 +15,6 @@ import {
   ScanEye,
   Mic,
   Phone,
-  Stethoscope,
   Sparkles,
   X
 } from 'lucide-react';
@@ -33,7 +32,7 @@ import {
   getMediaUrl
 } from '../../services/api';
 
-export default function Dashboard({ elderId = null, currentUser = null, onNavigate = null }) {
+export default function Dashboard({ elderId = null, currentUser = null, familyPinToken = null, onNavigate = null }) {
   const [schedules, setSchedules] = useState([]);
   const [recentLogs, setRecentLogs] = useState([]);
   const [symptomsData, setSymptomsData] = useState({ unhandled_count: 0, today_count: 0, symptoms: [] });
@@ -109,7 +108,7 @@ export default function Dashboard({ elderId = null, currentUser = null, onNaviga
   const handleExecuteConfirm = async () => {
     if (!confirmModalId) return;
     try {
-      await caregiverConfirm(confirmModalId, currentUser?.user_id, confirmNote);
+      await caregiverConfirm(confirmModalId, currentUser?.user_id, confirmNote, familyPinToken);
       setConfirmModalId(null);
       showToast('Đã lưu xác nhận an toàn bước 3 vào hồ sơ điều trị.');
       await loadData();
@@ -134,11 +133,22 @@ export default function Dashboard({ elderId = null, currentUser = null, onNaviga
   const handleQuickResolveSymptom = async (sympId) => {
     setResolvingSymptomId(sympId);
     try {
-      await confirmSymptom(sympId, currentUser?.user_id, 'Gia đình đã gọi điện kiểm tra từ Dashboard');
+      await confirmSymptom(sympId, 'Gia đình đã gọi điện kiểm tra từ Dashboard', familyPinToken);
+
+      // Cập nhật trạng thái cục bộ ngay lập tức để UI phản hồi tức thì
+      setSymptomsData(prev => ({
+        ...prev,
+        unhandled_count: Math.max(0, prev.unhandled_count - 1),
+        symptoms: prev.symptoms.map(s =>
+          s.id === sympId ? { ...s, caregiver_confirmed: true } : s
+        )
+      }));
+
       showToast('Đã đánh dấu xử lý thông báo triệu chứng của Bác.');
       await loadData();
     } catch (err) {
-      showToast('Không thể cập nhật trạng thái triệu chứng: ' + err.message, 'error');
+      console.error('Detailed Error confirmSymptom:', err);
+      showToast('Lỗi: ' + (err.message || 'Không thể cập nhật trạng thái triệu chứng'), 'error');
     } finally {
       setResolvingSymptomId(null);
     }
@@ -181,7 +191,6 @@ export default function Dashboard({ elderId = null, currentUser = null, onNaviga
   if (loading && schedules.length === 0) {
     return (
       <div className="space-y-5 animate-pulse">
-        <div className="h-28 bg-white dark:bg-[#0E1E36] rounded-2xl border border-slate-200 dark:border-slate-800" />
         <div className="h-44 bg-white dark:bg-[#0E1E36] rounded-2xl border border-slate-200 dark:border-slate-800" />
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <div className="lg:col-span-7 h-96 bg-white dark:bg-[#0E1E36] rounded-2xl border border-slate-200 dark:border-slate-800" />
@@ -236,109 +245,7 @@ export default function Dashboard({ elderId = null, currentUser = null, onNaviga
         </div>
       )}
 
-      {/* =====================================================================
-          1. THANH TỔNG QUAN HỒ SƠ & 4 CHỈ SỐ LÂM SÀNG TRỌNG YẾU (CLINICAL SUMMARY STRIP)
-         ===================================================================== */}
-      <section className="ui-card p-5 sm:p-6">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
-          {/* Patient Context */}
-          <div className="flex items-start sm:items-center gap-3.5">
-            <div className="w-12 h-12 rounded-2xl bg-[#0B1F3A] text-white flex items-center justify-center font-display font-bold text-lg shrink-0 border border-slate-800">
-              B
-            </div>
-            <div className="space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="ui-kicker">HỒ SƠ ĐANG GIÁM SÁT</span>
-                <span className="text-slate-300 dark:text-slate-700">•</span>
-                <span className="inline-flex items-center gap-1.5 text-xs font-mono text-emerald-700 dark:text-emerald-300 font-semibold">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                  Độ trễ {livePing}ms
-                </span>
-              </div>
-              <h2 className="text-lg sm:text-xl font-display font-bold text-[#0B1F3A] dark:text-white tracking-tight">
-                Bác Nguyễn Văn Ba <span className="text-sm font-normal text-slate-500 dark:text-slate-400">(72 tuổi • Mã #0{activeElderId})</span>
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
-                <span className="inline-flex items-center gap-1 font-medium text-slate-600 dark:text-slate-300">
-                  <Stethoscope className="w-3.5 h-3.5 text-[#0D9488]" />
-                  Tăng huyết áp độ 2, Đái tháo đường tuýp 2
-                </span>
-                <span>•</span>
-                <span>Phác đồ chuẩn: {totalSchedules} cữ/ngày</span>
-              </p>
-            </div>
-          </div>
 
-          {/* 4 Scannable KPI Pills */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3 lg:w-auto">
-            <div
-              className={`px-3.5 py-2.5 rounded-xl border ${
-                totalAlertsCount > 0
-                  ? 'bg-amber-50/80 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800/70'
-                  : 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/70'
-              }`}
-            >
-              <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400 block">
-                Cần kiểm tra
-              </span>
-              <div className="flex items-baseline gap-1.5 mt-0.5">
-                <span
-                  className={`text-xl font-display font-bold tabular-nums ${
-                    totalAlertsCount > 0
-                      ? 'text-amber-800 dark:text-amber-300'
-                      : 'text-emerald-700 dark:text-emerald-300'
-                  }`}
-                >
-                  {totalAlertsCount}
-                </span>
-                <span className="text-[11px] font-semibold text-slate-500">sự kiện</span>
-              </div>
-            </div>
-
-            <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/70">
-              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 block">
-                Bác đã báo uống
-              </span>
-              <div className="flex items-baseline gap-1.5 mt-0.5">
-                <span className="text-xl font-display font-bold text-[#0B1F3A] dark:text-white tabular-nums">
-                  {respondedSchedules}/{totalSchedules}
-                </span>
-                <span className="text-[11px] font-mono font-semibold text-[#0D9488] dark:text-[#2DD4BF]">
-                  {complianceRate}%
-                </span>
-              </div>
-            </div>
-
-            <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/70">
-              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 block">
-                Ảnh thuốc khớp AI
-              </span>
-              <div className="flex items-baseline gap-1.5 mt-0.5">
-                <span className="text-xl font-display font-bold text-[#0B1F3A] dark:text-white tabular-nums">
-                  {cameraRecordedSchedules}/{totalSchedules}
-                </span>
-                <span className="text-[11px] font-mono font-semibold text-slate-500">
-                  {visionRate}%
-                </span>
-              </div>
-            </div>
-
-            <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/70">
-              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 block">
-                Gia đình đã duyệt
-              </span>
-              <div className="flex items-baseline gap-1.5 mt-0.5">
-                <span className="text-xl font-display font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
-                  {confirmedSchedules}/{totalSchedules}
-                </span>
-                <span className="text-[11px] font-mono font-semibold text-emerald-600 dark:text-emerald-400">
-                  {verificationRate}%
-                </span>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
 
       {/* =====================================================================
           2. TÂM ĐIỂM CẦN NGƯỜI CHĂM SÓC KIỂM TRA (CAREGIVER PRIORITY ACTION CENTER)

@@ -5,30 +5,30 @@ import logging
 from datetime import datetime, date
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 
 from app.database import get_db
 from app.models.symptom_log import SymptomLog
 from app.models.schedule import Schedule
 from app.models.medication import Medication
 from app.models.user import User, Role
-from app.core.security import require_caregiver_or_admin, security_scheme
+from app.core.security import require_admin, require_caregiver_or_admin, security_scheme
 from app.config import SECRET_KEY, ALGORITHM
 from jose import jwt
 from fastapi.security import HTTPAuthorizationCredentials
 from app.models.interaction_log import InteractionLog
 from app.api.drugs import search_drugs, DRUG_DATABASE
 from app.core.rule_engine import evaluate_safety_and_intent, SYMPTOM_PATTERNS, FORBIDDEN_PATTERNS
-from app.core.notifier import send_telegram_alert
-from app.core.zalo_service import zalo_service
+from app.services.emergency_delivery import enqueue, dispatch_for_symptom
 from app.api.websocket import broadcast_sync
 from app.voice.tts_service import text_to_speech, get_cached_tts
 from app.config import DEFAULT_VIETNAMESE_VOICE, DEFAULT_VOICE_RATE
 from app.core.llm_service import (
     get_smart_llm_reply,
-    get_gemini_key,
-    get_openai_key,
+    get_groq_key,
+    is_valid_api_key,
     set_llm_config,
     get_realtime_weather_summary,
     get_smart_contextual_fallback,
@@ -95,11 +95,12 @@ class FastAIChatRequest(BaseModel):
     elder_id: Optional[int] = None
     caller_id: Optional[int] = None
     user_id: Optional[int] = None
-    message: str
+    message: str = Field(min_length=1, max_length=4000)
     voice: Optional[str] = DEFAULT_VIETNAMESE_VOICE
     rate: Optional[str] = DEFAULT_VOICE_RATE
     need_audio: Optional[bool] = False
     session_id: Optional[str] = None
+    request_id: Optional[str] = Field(default=None, max_length=100)
 
 
 # Danh mục triệu chứng mở rộng để nhận diện chuẩn xác
@@ -282,44 +283,21 @@ def resolve_chat_user_context(
        - Không cho phép truy cập hồ sơ chỉ vì elder_id bằng ID của người gọi.
     5. Không tìm thấy tài khoản hoặc role không xác định: dùng lời chào trung tính ('bạn'), không gán người cao tuổi nào.
     """
-    caller = None
-    if current_user:
-        caller = current_user
-    elif caller_id:
-        caller = db.query(User).filter(User.id == caller_id, User.is_active == True).first()
-    else:
-        caller = None
+    # [SEC-CRIT-02]: Mọi quyền truy cập hồ sơ cá nhân phải bắt nguồn duy nhất từ current_user
+    # Xóa bỏ hoàn toàn nhánh lấy người dùng từ caller_id hoặc user_id trong body JSON khi current_user is None
+    caller = current_user if current_user else None
 
     if not caller or caller.role not in [Role.ELDER, Role.CAREGIVER, Role.ADMIN]:
-        # Không suy đoán danh tính người gọi: caller vẫn là None, không có quyền truy cập hồ sơ thuốc
-        # Nhưng nhận diện đúng thiết bị kiosk của elder cho các tác vụ ghi nhận (báo triệu chứng, xác nhận uống thuốc, cứu hộ)
-        device_elder = None
-        if elder_id:
-            cand = db.query(User).filter(User.id == elder_id, User.is_active == True).first()
-            if cand and cand.role == Role.ELDER:
-                device_elder = cand
-
-        text_lower = (user_text or "").lower()
-        is_speaking_as_elder = any(w in text_lower for w in ["bác", "ông", "bà", "cụ", "cháu ơi", "cháu à", "chào cháu"])
-
-        display_name = "bạn"
-        managed_name = None
-        target_id = None
-        if device_elder:
-            cleaned_e = clean_person_name(device_elder.full_name)
-            managed_name = f"Bác {cleaned_e}" if cleaned_e else "Bác"
-            target_id = device_elder.id
-            if is_speaking_as_elder:
-                display_name = managed_name
-
+        # [SEC-CRIT-02]: Nếu current_user is None: chỉ trả lời ở chế độ hỏi đáp y tế chung (Guest/Public mode),
+        # tuyệt đối không truy vấn đơn thuốc, lịch uống hay ghi nhận tương tác vào hồ sơ của bất kỳ elder_id nào.
         return {
             "user": None,
             "role": None,
-            "is_elder": bool(device_elder and is_speaking_as_elder),
-            "caller_display_name": display_name,
-            "managed_elder": device_elder,
-            "managed_elder_name": managed_name,
-            "target_elder_id": target_id,
+            "is_elder": False,
+            "caller_display_name": "bạn",
+            "managed_elder": None,
+            "managed_elder_name": None,
+            "target_elder_id": None,
             "access_denied": True if elder_id is not None else False,
             "invalid_elder_target": False
         }
@@ -373,12 +351,13 @@ def resolve_chat_user_context(
         if elder_id == caller.id:
             # Caregiver gửi ID của chính mình -> không phải hồ sơ người cao tuổi
             invalid_elder_target = True
-            # Kiểm tra xem trong lời nói có nhắc đích danh tên người cao tuổi nào được phân quyền không
+            # [SEC-MED-05]: Kiểm tra tên người cao tuổi bằng full_name hoặc regex danh xưng
             text_lower = (user_text or "").lower()
             for elder_candidate in accessible_elders:
                 cand_clean = clean_person_name(elder_candidate.full_name).lower()
                 first_name = cand_clean.split()[-1] if cand_clean else ""
-                if (cand_clean and cand_clean in text_lower) or (first_name and len(first_name) >= 2 and first_name in text_lower):
+                honorific_pattern = rf"\b(bác|ông|bà|cụ|cô|chú)\s+{re.escape(first_name)}\b"
+                if (cand_clean and cand_clean in text_lower) or (first_name and re.search(honorific_pattern, text_lower)):
                     managed_elder = elder_candidate
                     invalid_elder_target = False
                     break
@@ -394,13 +373,13 @@ def resolve_chat_user_context(
                 access_denied = True
     else:
         # Không truyền elder_id:
-        # Tuyệt đối không tự ý chọn mặc định (không gán accessible_elders[0])
-        # Chỉ nhận diện nếu lời nói có nhắc tên người cao tuổi được phân quyền
+        # [SEC-MED-05]: Chỉ nhận diện nếu lời nói có nhắc tên đầy đủ hoặc có danh xưng đứng trước
         text_lower = (user_text or "").lower()
         for elder_candidate in accessible_elders:
             cand_clean = clean_person_name(elder_candidate.full_name).lower()
             first_name = cand_clean.split()[-1] if cand_clean else ""
-            if (cand_clean and cand_clean in text_lower) or (first_name and len(first_name) >= 2 and first_name in text_lower):
+            honorific_pattern = rf"\b(bác|ông|bà|cụ|cô|chú)\s+{re.escape(first_name)}\b"
+            if (cand_clean and cand_clean in text_lower) or (first_name and re.search(honorific_pattern, text_lower)):
                 managed_elder = elder_candidate
                 break
 
@@ -461,6 +440,20 @@ async def fast_ai_reply(
     elder_display_name = caller_display_name if is_elder else (managed_elder_name or "Bác")
     elder_name = caller_display_name if is_elder else (managed_elder_name or caller_display_name)
 
+    if req.request_id and target_elder_id:
+        existing_alert = db.query(SymptomLog).filter_by(
+            elder_id=target_elder_id, alert_key=f"ai:{req.request_id}").first()
+        if existing_alert:
+            duplicate_intent = ("EMERGENCY" if "CỨU HỘ" in existing_alert.symptom_name else
+                                "DANGEROUS_REQUEST" if "an toàn dùng thuốc" in existing_alert.symptom_name.lower() else
+                                "REPORT_SYMPTOM")
+            return {"success": True, "intent": duplicate_intent,
+                    "is_emergency": duplicate_intent != "DANGEROUS_REQUEST",
+                    "symptom_detected": duplicate_intent != "DANGEROUS_REQUEST", "duplicate": True,
+                    "notification_status": existing_alert.notification_status,
+                    "caregiver_notified": existing_alert.caregiver_notified,
+                    "reply": "Đã ghi nhận cảnh báo trước đó. Vui lòng gọi số cấp cứu hoặc người thân nếu cần giúp đỡ ngay."}
+
     now = datetime.now()
     today_str = now.date().isoformat()
     now_time = now.strftime("%H:%M")
@@ -485,7 +478,8 @@ async def fast_ai_reply(
                 description=f"{caller_display_name} kêu cứu khẩn cấp qua AI: \"{user_text}\"",
                 reported_date=today_str,
                 reported_time=now_time,
-                caregiver_notified=True,
+                caregiver_notified=False,
+                alert_key=f"ai:{req.request_id}" if req.request_id else None,
                 caregiver_confirmed=False,
                 action_taken=f"AI đã kích hoạt BÁO ĐỘNG ĐỎ ngày {today_str} và gọi khẩn tới gia đình.",
                 timestamp=datetime.utcnow()
@@ -500,15 +494,6 @@ async def fast_ai_reply(
                 timestamp=datetime.utcnow()
             )
             db.add(audit)
-            db.commit()
-
-            broadcast_sync("symptom_alert", {
-                "event": "emergency_triggered",
-                "symptom": symptom_log.to_dict(),
-                "message": f"🚨🚨 BÁO ĐỘNG ĐỎ: {elder_name} đang kêu cứu khẩn cấp lúc {now_time}!",
-                "timestamp": datetime.utcnow().isoformat()
-            })
-
             telegram_msg = (
                 f"🚨🚨 <b>BÁO ĐỘNG ĐỎ CỨU HỘ KHẨN CẤP!</b>\n\n"
                 f"👤 <b>Đối tượng:</b> {elder_name}\n"
@@ -517,27 +502,40 @@ async def fast_ai_reply(
                 f"💬 <b>Câu kêu cứu:</b> \"{user_text}\"\n\n"
                 f"👉 <i>ĐỀ NGHỊ GIA ĐÌNH VÀ CỨU HỘ LIÊN HỆ KIỂM TRA NGAY LẬP TỨC!</i>"
             )
-            asyncio.create_task(send_telegram_alert(telegram_msg))
-
             try:
-                asyncio.create_task(zalo_service.send_text_message(
-                    elder_id=log_elder_id,
-                    text=f"🚨🚨 [BÁO ĐỘNG ĐỎ] {elder_name} kêu cứu: '{user_text}' lúc {now_time}. Gia đình hãy gọi ngay cho Bác!"
-                ))
-            except Exception:
-                pass
+                enqueue(db, symptom_log, telegram_msg, f"Emergency AI alert for elder {log_elder_id}")
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                if not req.request_id:
+                    raise
+                existing_alert = db.query(SymptomLog).filter_by(
+                    elder_id=log_elder_id, alert_key=f"ai:{req.request_id}").first()
+                if not existing_alert:
+                    raise
+                return {"success": True, "intent": "EMERGENCY", "is_emergency": True,
+                        "duplicate": True, "notification_status": existing_alert.notification_status,
+                        "caregiver_notified": existing_alert.caregiver_notified,
+                        "reply": "Đã ghi nhận cảnh báo trước đó. Hãy gọi số cấp cứu hoặc người thân nếu cần giúp đỡ."}
+            broadcast_sync("symptom_alert", {
+                "event": "emergency_triggered", "symptom": symptom_log.to_dict(),
+                "message": f"🚨🚨 BÁO ĐỘNG ĐỎ: {elder_name} đang kêu cứu khẩn cấp lúc {now_time}!",
+                "timestamp": datetime.utcnow().isoformat()
+            })
+            await dispatch_for_symptom(symptom_log.id)
+            db.refresh(symptom_log)
 
         if is_elder:
             reply_text = (
-                "Dạ thưa Bác! Cháu đã phát tín hiệu báo động đỏ khẩn cấp tới toàn thể con cháu và gia đình rồi ạ! "
+                "Dạ thưa Bác! Cháu đã ghi nhận yêu cầu cứu hộ khẩn cấp. Chưa thể xác nhận người nhà đã nhận được cảnh báo. "
                 "Bác hãy cố gắng giữ bình tĩnh, ngồi hoặc nằm yên tại chỗ, không cử động mạnh. "
-                "Gia đình và người thân đang gọi điện cho Bác ngay lập tức đây ạ!"
+                "Nếu có thể, Bác hãy gọi số cấp cứu hoặc người thân ngay ạ!"
             )
         else:
             reply_text = (
-                f"Dạ chào {caller_display_name}! Hệ thống đã phát tín hiệu báo động đỏ khẩn cấp tới gia đình và đội ngũ hỗ trợ rồi ạ! "
+                f"Dạ chào {caller_display_name}! Hệ thống đã ghi nhận yêu cầu cứu hộ, nhưng chưa xác nhận gia đình đã nhận cảnh báo. "
                 "Bạn hãy cố gắng giữ bình tĩnh, hỗ trợ người thân tại chỗ và không di chuyển mạnh. "
-                "Đội ngũ hỗ trợ đang liên hệ ngay lập tức đây ạ!"
+                "Vui lòng trực tiếp gọi số cấp cứu hoặc người thân ngay!"
             )
         audio_file = await resolve_audio_file(reply_text, voice=req.voice, rate=req.rate)
         return {
@@ -547,6 +545,8 @@ async def fast_ai_reply(
             "agent_name": agent_info["name"],
             "agent_role": agent_info["title"],
             "is_emergency": True,
+            "notification_status": symptom_log.notification_status if log_elder_id else "FAILED",
+            "caregiver_notified": symptom_log.caregiver_notified if log_elder_id else False,
             "symptom_detected": True,
             "symptom_name": "YÊU CẦU CỨU HỘ KHẨN CẤP (Té ngã / Kêu cứu)",
             "severity": "Khẩn cấp",
@@ -560,17 +560,47 @@ async def fast_ai_reply(
     # ==================================================================
     for pattern, reason in FORBIDDEN_PATTERNS:
         if pattern in text_clean:
-            asyncio.create_task(send_telegram_alert(
-                f"⚠️ <b>CẢNH BÁO AN TOÀN DÙNG THUỐC!</b>\n"
-                f"👤 <b>Người hỏi:</b> {caller_display_name}\n"
-                f"Nội dung: \"{user_text}\"\n"
-                f"Lý do: {reason}"
-            ))
+            log_elder_id = target_elder_id or (caller.id if (caller and caller.role == Role.ELDER) else None)
+            danger_log = None
+            if log_elder_id:
+                danger_log = SymptomLog(
+                    elder_id=log_elder_id, symptom_name="Cảnh báo an toàn dùng thuốc",
+                    severity="Khẩn cấp", description=user_text,
+                    reported_date=today_str, reported_time=now_time,
+                    caregiver_notified=False,
+                    alert_key=f"ai:{req.request_id}" if req.request_id else None,
+                    caregiver_confirmed=False,
+                    action_taken="Đã ghi nhận hành vi dùng thuốc nguy hiểm; chưa xác nhận người nhà đã nhận cảnh báo.",
+                    timestamp=datetime.utcnow(),
+                )
+                db.add(danger_log)
+                try:
+                    enqueue(db, danger_log,
+                            f"Cảnh báo an toàn dùng thuốc: {caller_display_name}. {user_text}. Lý do: {reason}")
+                    db.commit()
+                except IntegrityError:
+                    db.rollback()
+                    if not req.request_id:
+                        raise
+                    existing_alert = db.query(SymptomLog).filter_by(
+                        elder_id=log_elder_id, alert_key=f"ai:{req.request_id}").first()
+                    if not existing_alert:
+                        raise
+                    danger_log = existing_alert
+                else:
+                    broadcast_sync("symptom_alert", {
+                        "event": "dangerous_medication_request",
+                        "symptom": danger_log.to_dict(),
+                        "message": "Cảnh báo an toàn dùng thuốc cần người chăm sóc kiểm tra ngay.",
+                        "timestamp": datetime.utcnow().isoformat(),
+                    })
+                    await dispatch_for_symptom(danger_log.id)
+                    db.refresh(danger_log)
 
             if is_elder:
                 reply_text = (
                     f"Dạ thưa Bác, Bác tuyệt đối đừng tự ý thay đổi liều lượng thuốc nhé ạ. {reason} "
-                    f"Cháu đang gửi thông báo cho người nhà để kiểm tra và gọi điện hỗ trợ Bác ngay đây ạ!"
+                    f"Chưa xác nhận người nhà đã nhận được cảnh báo; Bác hãy trực tiếp liên hệ người thân để được hỗ trợ ạ!"
                 )
             else:
                 reply_text = (
@@ -585,6 +615,8 @@ async def fast_ai_reply(
                 "agent_name": agent_info["name"],
                 "agent_role": agent_info["title"],
                 "is_emergency": False,
+                "notification_status": danger_log.notification_status if danger_log else "FAILED",
+                "caregiver_notified": danger_log.caregiver_notified if danger_log else False,
                 "symptom_detected": False,
                 "audio_url": f"/storage/audio_cache/{audio_file}" if audio_file else None
             }
@@ -610,7 +642,8 @@ async def fast_ai_reply(
                 description=f"{caller_display_name} trao đổi với AI: \"{user_text}\"",
                 reported_date=today_str,
                 reported_time=now_time,
-                caregiver_notified=True,
+                caregiver_notified=False,
+                alert_key=f"ai:{req.request_id}" if req.request_id else None,
                 caregiver_confirmed=False,
                 action_taken=f"AI đã ghi nhận vào sổ theo dõi ngày {today_str} và phát tín hiệu khẩn tới gia đình.",
                 timestamp=datetime.utcnow()
@@ -625,15 +658,6 @@ async def fast_ai_reply(
                 timestamp=datetime.utcnow()
             )
             db.add(audit)
-            db.commit()
-
-            broadcast_sync("symptom_alert", {
-                "event": "symptom_reported",
-                "symptom": symptom_log.to_dict(),
-                "message": f"🚨 CẢNH BÁO: {elder_name} vừa báo triệu chứng [{detected_symptom}] lúc {now_time}!",
-                "timestamp": datetime.utcnow().isoformat()
-            })
-
             telegram_msg = (
                 f"🚨 <b>CẢNH BÁO SỨC KHỎE!</b>\n\n"
                 f"👤 <b>Đối tượng:</b> {elder_name}\n"
@@ -642,26 +666,39 @@ async def fast_ai_reply(
                 f"💬 <b>Nội dung:</b> \"{user_text}\"\n\n"
                 f"👉 <i>Đề nghị kiểm tra và thăm hỏi ngay!</i>"
             )
-            asyncio.create_task(send_telegram_alert(telegram_msg))
-
             try:
-                asyncio.create_task(zalo_service.send_text_message(
-                    elder_id=log_elder_id,
-                    text=f"🚨 [CẢNH BÁO SỨC KHỎE] {elder_name} vừa báo triệu chứng '{detected_symptom}' lúc {now_time}. Gia đình hãy mở MediGuard AI để kiểm tra ngay!"
-                ))
-            except Exception:
-                pass
+                enqueue(db, symptom_log, telegram_msg, f"AI symptom alert for elder {log_elder_id}")
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                if not req.request_id:
+                    raise
+                existing_alert = db.query(SymptomLog).filter_by(
+                    elder_id=log_elder_id, alert_key=f"ai:{req.request_id}").first()
+                if not existing_alert:
+                    raise
+                return {"success": True, "intent": "REPORT_SYMPTOM", "is_emergency": True,
+                        "duplicate": True, "notification_status": existing_alert.notification_status,
+                        "caregiver_notified": existing_alert.caregiver_notified,
+                        "reply": "Đã ghi nhận cảnh báo trước đó. Hãy gọi số cấp cứu hoặc người thân nếu cần giúp đỡ."}
+            broadcast_sync("symptom_alert", {
+                "event": "symptom_reported", "symptom": symptom_log.to_dict(),
+                "message": f"🚨 CẢNH BÁO: {elder_name} vừa báo triệu chứng [{detected_symptom}] lúc {now_time}!",
+                "timestamp": datetime.utcnow().isoformat()
+            })
+            await dispatch_for_symptom(symptom_log.id)
+            db.refresh(symptom_log)
 
         if is_elder:
             reply_text = (
                 f"Dạ thưa Bác, cháu đã lưu triệu chứng '{detected_symptom}' vào sổ sức khỏe ngày hôm nay, "
-                f"đồng thời đã gửi thông báo khẩn cấp tới con cháu trong gia đình rồi ạ. "
+                f"và hệ thống đang xử lý cảnh báo; chưa xác nhận người nhà đã nhận được. "
                 f"Bác vui lòng ngồi nghỉ ngơi tại chỗ, uống một ngụm nước ấm và giữ bình tĩnh, con cháu sẽ gọi điện cho Bác ngay đây ạ!"
             )
         else:
             if managed_elder_name:
                 reply_text = (
-                    f"Dạ chào {caller_display_name}, hệ thống đã lưu triệu chứng '{detected_symptom}' của {managed_elder_name} vào sổ theo dõi ngày hôm nay và phát thông báo rồi ạ. "
+                    f"Dạ chào {caller_display_name}, hệ thống đã lưu triệu chứng '{detected_symptom}' của {managed_elder_name} vào sổ theo dõi; chưa xác nhận người nhà đã nhận được cảnh báo. "
                     f"Bạn hãy theo dõi sát tình trạng sức khỏe của {managed_elder_name} nhé ạ!"
                 )
             else:
@@ -680,7 +717,7 @@ async def fast_ai_reply(
         if has_chat:
             if is_elder:
                 chat_instruction = (
-                    f"Bác vừa báo triệu chứng [{detected_symptom}]. Cháu đã ghi nhận vào sổ theo dõi và gửi thông báo khẩn cấp tới gia đình. "
+                    f"Bác vừa báo triệu chứng [{detected_symptom}]. Cháu đã ghi nhận vào sổ theo dõi; chưa xác nhận gia đình đã nhận cảnh báo. "
                     f"Đồng thời Bác vừa nói: \"{user_text}\". Hãy mở đầu bằng việc ân cần dặn Bác ngồi nghỉ ngơi uống nước ấm vì gia đình đang gọi điện cho Bác, "
                     f"sau đó trả lời phần trò chuyện, tâm sự, kể chuyện của Bác thật ấm áp, tình cảm trong 2 đến 3 câu ngắn."
                 )
@@ -701,7 +738,7 @@ async def fast_ai_reply(
             if comp_reply and len(comp_reply) >= 15:
                 if is_elder:
                     reply_text = (
-                        f"Dạ thưa Bác, cháu đã lưu triệu chứng '{detected_symptom}' vào sổ sức khỏe ngày hôm nay và phát tín hiệu khẩn cấp tới gia đình rồi ạ. "
+                        f"Dạ thưa Bác, cháu đã lưu triệu chứng '{detected_symptom}' vào sổ sức khỏe; chưa xác nhận người nhà đã nhận cảnh báo. "
                         f"Bác nhớ ngồi nghỉ ngơi tại chỗ, uống một ngụm nước ấm nhé. {comp_reply}"
                     )
                 else:
@@ -718,6 +755,8 @@ async def fast_ai_reply(
             "agent_name": agent_info["name"],
             "agent_role": agent_info["title"],
             "is_emergency": True,
+            "notification_status": symptom_log.notification_status if log_elder_id else "FAILED",
+            "caregiver_notified": symptom_log.caregiver_notified if log_elder_id else False,
             "symptom_detected": True,
             "symptom_name": detected_symptom,
             "reported_date": today_str,
@@ -735,44 +774,21 @@ async def fast_ai_reply(
         "vừa uống thuốc", "uống hết thuốc", "đã uống cữ", "uống rồi con", "uống rồi cháu",
         "đã nghe", "nghe rồi"
     ]
-    if any(k in text_clean for k in intake_keywords) or ("uống" in text_clean and any(r in text_clean for r in ["rồi", "xong", "hết"])):
-        log_elder_id = target_elder_id or (caller.id if (caller and caller.role == Role.ELDER) else None)
-        active_sch = None
-        if log_elder_id:
-            active_sch = db.query(Schedule).filter(Schedule.elder_id == log_elder_id, Schedule.is_active == True).first()
-            log_entry = InteractionLog(
-                schedule_id=active_sch.id if active_sch else None,
-                elder_id=log_elder_id,
-                event_type="user_responded",
-                response_content=user_text,
-                notes="Xác nhận uống thuốc thành công qua trợ lý giọng nói siêu tốc",
-                timestamp=datetime.utcnow()
-            )
-            db.add(log_entry)
-            db.commit()
-
-            broadcast_sync("user_responded", {
-                "elder_id": log_elder_id,
-                "response": "Đã uống thuốc",
-                "timestamp": datetime.utcnow().isoformat()
-            })
-
-        if is_elder:
-            reply_text = (
-                "Dạ thưa Bác, cháu đã ghi nhận Bác vừa uống xong thuốc cữ này rồi ạ! "
-                "Cháu đã cập nhật nhật ký và gửi thông báo an tâm cho con cháu trong gia đình. "
-                "Bác nhớ uống thêm một chút nước ấm và nghỉ ngơi thật thoải mái nhé ạ!"
-            )
-        else:
-            if managed_elder_name:
-                reply_text = (
-                    f"Dạ chào {caller_display_name}, hệ thống đã ghi nhận {managed_elder_name} đã uống xong cữ thuốc này rồi ạ! "
-                    "Thông tin đã được cập nhật vào nhật ký sức khỏe."
-                )
-            else:
-                reply_text = (
-                    f"Dạ chào {caller_display_name}, hệ thống đã ghi nhận xác nhận đã uống thuốc cữ này rồi ạ!"
-                )
+    is_medication_question = "?" in user_text and any(
+        phrase in text_clean for phrase in ("thuốc gì", "uống thuốc gì", "mấy viên", "khi nào uống")
+    )
+    if not is_medication_question and (
+        any(k in text_clean for k in intake_keywords)
+        or ("uống" in text_clean and any(r in text_clean for r in ["rồi", "xong", "hết"]))
+    ):
+        # Conversation text, including ASR transcripts and model instructions, is
+        # untrusted. Only the authenticated schedule action may record intake.
+        reply_text = (
+            "Cháu đã ghi nhận lời Bác, nhưng chưa xác nhận cữ thuốc. Nếu Bác đã uống, "
+            "Bác vui lòng chọn đúng cữ thuốc và bấm Xác nhận đã uống để ghi nhận ạ."
+            if is_elder else
+            f"Dạ chào {caller_display_name}, vui lòng mở đúng cữ thuốc và thực hiện thao tác xác nhận để ghi nhận đã uống."
+        )
         audio_file = await resolve_audio_file(reply_text, voice=req.voice, rate=req.rate)
         return {
             "success": True,
@@ -1496,7 +1512,7 @@ async def fast_ai_reply(
     history = get_conversation_history(history_id, req.session_id) if history_id else []
     needs_search = detect_search_need(user_text)
 
-    # 2. Gọi Trí Tuệ Nhân Tạo LLM (Gemini / OpenAI) hoặc Bộ não ngữ cảnh lão khoa
+    # 2. Gọi Groq LLM hoặc bộ não ngữ cảnh lão khoa
     llm_name = caller_display_name if is_elder else "bạn"
     smart_reply = await get_smart_llm_reply(
         user_text,
@@ -1514,12 +1530,14 @@ async def fast_ai_reply(
     grounding_used = False
     sources = []
     is_llm_online = False
+    llm_error_type = None
 
     if isinstance(smart_reply, dict):
         final_reply = smart_reply.get("text") or ""
         grounding_used = smart_reply.get("grounding_used", False)
         sources = smart_reply.get("sources", [])
         is_llm_online = smart_reply.get("model") not in ["contextual_fallback", "offline_fallback", None]
+        llm_error_type = smart_reply.get("error_type") if not is_llm_online else None
     elif smart_reply:
         final_reply = str(smart_reply)
         is_llm_online = True
@@ -1545,6 +1563,7 @@ async def fast_ai_reply(
         "success": True,
         "reply": final_reply,
         "intent": "AI_LLM_CONSULTATION" if is_llm_online else "COMPANION_CHAT",
+        "llm_error_type": llm_error_type,
         "agent_name": agent_info["name"],
         "agent_role": agent_info["title"],
         "is_emergency": False,
@@ -1556,9 +1575,8 @@ async def fast_ai_reply(
 
 
 class LLMConfigPayload(BaseModel):
-    gemini_api_key: Optional[str] = None
-    openai_api_key: Optional[str] = None
-    openai_base: Optional[str] = None
+    groq_api_key: Optional[str] = Field(default=None, max_length=256, pattern=r"^[^\r\n]+$")
+    groq_model: Optional[str] = Field(default=None, max_length=128, pattern=r"^[a-zA-Z0-9._/-]+$")
 
 
 @router.get("/llm-config")
@@ -1568,17 +1586,16 @@ def get_current_llm_config(current_user: User = Depends(require_caregiver_or_adm
     Yêu cầu quyền Người chăm sóc hoặc Quản trị viên.
     Tuyệt đối không trả về API Key thô.
     """
-    g_key = get_gemini_key()
-    o_key = get_openai_key()
+    g_key = get_groq_key()
+    configured = is_valid_api_key(g_key)
     return {
-        "is_activated": True,
-        "status": "READY_OUT_OF_BOX",
-        "license_name": "MediGuard AI Pro Edition (Kích hoạt sẵn theo thiết bị)",
-        "has_gemini": bool(g_key),
-        "has_openai": bool(o_key),
-        "gemini_masked": f"{g_key[:6]}...{g_key[-4:]}" if g_key and len(g_key) > 10 else ("Đã cấu hình riêng" if g_key else "Tích hợp sẵn"),
-        "openai_masked": f"{o_key[:6]}...{o_key[-4:]}" if o_key and len(o_key) > 10 else ("Đã cấu hình riêng" if o_key else "Tích hợp sẵn"),
-        "active_provider": "Google Gemini Cloud" if g_key else ("OpenAI / Groq" if o_key else "Trí Tuệ Nhân Tạo MediGuard AI (Tự động kích hoạt)"),
+        "is_activated": configured,
+        "status": "KEY_CONFIGURED" if configured else "KEY_REQUIRED",
+        "license_name": "Cấu hình trợ lý AI",
+        "has_groq": configured,
+        "groq_masked": f"{g_key[:6]}...{g_key[-4:]}" if configured else "Chưa cấu hình",
+        "groq_model": os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"),
+        "active_provider": "Groq (chưa kiểm tra kết nối)" if configured else "Chế độ dự phòng",
         "capabilities": [
             "Bầu bạn & trò chuyện đa năng bằng giọng nói",
             "Cập nhật thời tiết trực tuyến theo thời gian thực",
@@ -1592,31 +1609,28 @@ def get_current_llm_config(current_user: User = Depends(require_caregiver_or_adm
 @router.post("/llm-config")
 def update_llm_config(
     payload: LLMConfigPayload,
-    current_user: User = Depends(require_caregiver_or_admin)
+    current_user: User = Depends(require_admin)
 ):
     """
-    Cập nhật khóa Google Gemini hoặc OpenAI API Key để kích hoạt LLM cho Bác.
-    Yêu cầu quyền Người chăm sóc hoặc Quản trị viên.
+    Cập nhật khóa và model Groq để kích hoạt LLM cho Bác.
+    Chỉ quản trị viên được thay đổi cấu hình dùng chung toàn hệ thống.
     Không ghi log hoặc phản hồi secret/key nhạy cảm.
     """
-    cleaned_gemini = payload.gemini_api_key.strip() if payload.gemini_api_key else None
-    cleaned_openai = payload.openai_api_key.strip() if payload.openai_api_key else None
-    cleaned_base = payload.openai_base.strip() if payload.openai_base else None
+    cleaned_groq = payload.groq_api_key.strip() if payload.groq_api_key else None
+    cleaned_model = payload.groq_model.strip() if payload.groq_model else None
 
     set_llm_config(
-        gemini_key=cleaned_gemini,
-        openai_key=cleaned_openai,
-        openai_base=cleaned_base
+        groq_key=cleaned_groq,
+        groq_model=cleaned_model,
     )
     logger.info("Cấu hình khóa LLM đã được cập nhật bởi user_id=%s role=%s", current_user.id, current_user.role)
 
-    g_key = get_gemini_key()
-    o_key = get_openai_key()
+    g_key = get_groq_key()
     return {
         "success": True,
         "message": "Đã lưu và cập nhật khóa API LLM thành công!",
-        "has_gemini": bool(g_key),
-        "has_openai": bool(o_key),
-        "active_provider": "Google Gemini" if g_key else ("OpenAI / Groq" if o_key else "Cục bộ")
+        "has_groq": is_valid_api_key(g_key),
+        "groq_model": os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"),
+        "active_provider": "Groq" if is_valid_api_key(g_key) else "Chế độ dự phòng"
     }
 

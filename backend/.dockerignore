@@ -1,0 +1,11 @@
+.env
+.env.*
+*.db
+*.sqlite*
+storage
+__pycache__
+**/__pycache__
+.pytest_cache
+.venv
+venv
+test*.mp3

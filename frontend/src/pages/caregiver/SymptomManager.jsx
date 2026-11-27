@@ -52,7 +52,8 @@ function detectSource(item) {
   return null;
 }
 
-export default function SymptomManager({ elderId, currentUser }) {
+export default function SymptomManager({ elderId, currentUser, familyPinToken = null }) {
+  const alertRequestId = useRef(null);
   const [symptomsData, setSymptomsData] = useState({
     total: 0,
     today_count: 0,
@@ -97,8 +98,8 @@ export default function SymptomManager({ elderId, currentUser }) {
     loadSymptoms();
 
     const disconnect = connectRealtimeUpdates((msg) => {
-      if (msg.type === 'symptom_alert' || msg.type === 'symptom_confirmed') {
-        playChimeSound();
+      if (msg.type === 'symptom_alert' || msg.type === 'symptom_confirmed' || msg.type === 'emergency_delivery_updated') {
+        if (msg.type !== 'emergency_delivery_updated') playChimeSound();
         loadSymptoms();
       }
     });
@@ -173,6 +174,7 @@ export default function SymptomManager({ elderId, currentUser }) {
     stopRecording();
     setShowAddModal(false);
     setModalError(null);
+    alertRequestId.current = null;
   };
 
   const handleSaveNewSymptom = async () => {
@@ -183,6 +185,9 @@ export default function SymptomManager({ elderId, currentUser }) {
     }
 
     stopRecording();
+    if (!alertRequestId.current || alertRequestId.current.text !== text) {
+      alertRequestId.current = { text, id: crypto.randomUUID() };
+    }
     setIsSaving(true);
     try {
       const targetElderId = elderId || (currentUser?.role === 'ELDER' ? (currentUser.user_id || currentUser.id) : null);
@@ -191,13 +196,14 @@ export default function SymptomManager({ elderId, currentUser }) {
         setIsSaving(false);
         return;
       }
-      await reportSymptom(
+      const result = await reportSymptom(
         targetElderId,
         text,
         newSeverity,
         text,
         'Người nhà ghi nhận thay cho Bác.',
-        modalMode
+        modalMode,
+        alertRequestId.current.id
       );
 
       playChimeSound();
@@ -206,7 +212,11 @@ export default function SymptomManager({ elderId, currentUser }) {
       setInterimVoice('');
       setNewSeverity('Trung bình');
       setModalError(null);
-      showToast('Đã lưu triệu chứng vào sổ theo dõi.');
+      alertRequestId.current = null;
+      showToast(result.notification_status === 'PROVIDER_ACCEPTED'
+        ? 'Đã lưu triệu chứng. Nhà cung cấp đã nhận yêu cầu cảnh báo; chưa xác nhận người nhà đã đọc.'
+        : 'Đã lưu triệu chứng. Chưa xác nhận gửi cảnh báo; hãy trực tiếp liên hệ người nhà nếu khẩn cấp.',
+      result.notification_status === 'PROVIDER_ACCEPTED' ? 'success' : 'error');
       loadSymptoms();
     } catch (err) {
       setModalError('Không thể lưu triệu chứng: ' + err.message);
@@ -217,8 +227,7 @@ export default function SymptomManager({ elderId, currentUser }) {
 
   const handleConfirmSymptom = async (symptomId) => {
     try {
-      const caregiverId = currentUser?.user_id;
-      await confirmSymptom(symptomId, caregiverId, 'Đã liên hệ kiểm tra bác an toàn');
+      await confirmSymptom(symptomId, 'Đã liên hệ kiểm tra bác an toàn', familyPinToken);
       showToast('Đã xác nhận xử lý triệu chứng.');
       loadSymptoms();
     } catch (err) {
@@ -435,6 +444,15 @@ export default function SymptomManager({ elderId, currentUser }) {
                         )}
                         {actionText && (
                           <p className="mt-1.5 text-xs text-slate-500">{actionText}</p>
+                        )}
+                        {item.notification_status && (
+                          <p className="mt-1.5 text-xs font-semibold text-amber-700 dark:text-amber-300">
+                            Cảnh báo: {{ PENDING: 'đang chờ gửi', SENDING: 'đang gửi',
+                              PROVIDER_ACCEPTED: 'nhà cung cấp đã nhận yêu cầu, chưa xác nhận người nhà đã đọc',
+                              FAILED: 'gửi thất bại, cần liên hệ trực tiếp',
+                              UNKNOWN: 'chưa rõ kết quả gửi, cần liên hệ trực tiếp',
+                              CAREGIVER_ACKNOWLEDGED: 'người chăm sóc đã xác nhận xử lý' }[item.notification_status] || 'chưa rõ'}
+                          </p>
                         )}
 
                         <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">

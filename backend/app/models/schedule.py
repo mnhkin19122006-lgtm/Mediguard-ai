@@ -39,8 +39,10 @@ class Schedule(Base):
     reference_image = Column(String, nullable=True)     # Ảnh mẫu ngăn thuốc (Baseline) do con cái chụp
     compartment_number = Column(Integer, default=1, nullable=True) # Số ngăn thuốc trên khay (1, 2, 3...)
 
+    # Relationships
     elder = relationship("User", foreign_keys=[elder_id])
     verifier = relationship("User", foreign_keys=[verified_by])
+    occurrences = relationship("MedicationOccurrence", back_populates="schedule", cascade="all, delete-orphan")
 
     # ------------------------------------------------------------------
     # Validate dữ liệu

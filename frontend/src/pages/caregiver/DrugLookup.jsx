@@ -40,7 +40,7 @@ const CATEGORIES = [
   'Thuốc Bổ Não & Tuần Hoàn'
 ];
 
-export default function DrugLookup({ elderId = 1 }) {
+export default function DrugLookup({ elderId = null, currentUser = null }) {
   const [activeMode, setActiveMode] = useState('verify'); // 'verify' | 'image' | 'prescription' | 'text'
   const [feedbackToast, setFeedbackToast] = useState(null);
 
@@ -51,13 +51,9 @@ export default function DrugLookup({ elderId = 1 }) {
 
   // State cho Trạm Kiểm Tra Hình Ảnh Thuốc (Match / Mismatch / Low Confidence)
   const [elderMeds, setElderMeds] = useState([]);
-  const [selectedMedId, setSelectedMedId] = useState('1');
-  const [verifyPreview, setVerifyPreview] = useState('/demo_pills/amlodipine.jpg');
-  const [verifyResult, setVerifyResult] = useState({
-    cv_status: 'MATCHED',
-    confidence_score: 0.96,
-    message: 'Hình ảnh vỉ thuốc trùng khớp với mẫu Amlodipine 5mg trong phác đồ điều trị của Bác.'
-  });
+  const [selectedMedId, setSelectedMedId] = useState('');
+  const [verifyPreview, setVerifyPreview] = useState(null);
+  const [verifyResult, setVerifyResult] = useState(null);
   const [isVerifyingPill, setIsVerifyingPill] = useState(false);
   const verifyInputRef = useRef(null);
 
@@ -85,12 +81,19 @@ export default function DrugLookup({ elderId = 1 }) {
   const [prescriptionText, setPrescriptionText] = useState('');
   const [isScanningPrescription, setIsScanningPrescription] = useState(false);
   const [prescriptionResult, setPrescriptionResult] = useState(null);
+  const [prescriptionReviewed, setPrescriptionReviewed] = useState(false);
   const [isBatchAdding, setIsBatchAdding] = useState(false);
   const [batchAddSuccess, setBatchAddSuccess] = useState('');
   const presFileInputRef = useRef(null);
 
+  const targetElderId = elderId ?? (
+    currentUser?.role === 'ELDER'
+      ? (currentUser.user_id ?? currentUser.id ?? null)
+      : null
+  );
+
   useEffect(() => {
-    fetchMedications(elderId)
+    fetchMedications(targetElderId)
       .then((data) => {
         if (Array.isArray(data) && data.length > 0) {
           setElderMeds(data);
@@ -98,31 +101,33 @@ export default function DrugLookup({ elderId = 1 }) {
         }
       })
       .catch((e) => console.warn('Lỗi tải danh mục thuốc:', e));
-  }, [elderId]);
+  }, [targetElderId]);
 
   const currentSelectedMed = elderMeds.find((m) => String(m.id) === String(selectedMedId)) || elderMeds[0];
 
   const handleRunPillVerification = async (blobOrFile, previewUrl) => {
+    if (!selectedMedId) {
+      showToast('Vui lòng chọn thuốc cần đối chiếu.', 'error');
+      return;
+    }
     setIsVerifyingPill(true);
+    setVerifyResult(null);
     setVerifyPreview(previewUrl);
     playChimeSound();
 
     const formData = new FormData();
-    formData.append('medication_id', selectedMedId || '1');
+    formData.append('medication_id', selectedMedId);
     formData.append('file', blobOrFile, 'pill_check.jpg');
 
     try {
       const data = await verifyPillImage(formData);
-      setVerifyResult(data);
+      setVerifyResult({ ...data, cv_status: data.cv_status || data.status });
       if (data.message) {
         speakText(data.message).catch(() => {});
       }
     } catch (err) {
-      setVerifyResult({
-        cv_status: 'LOW_CONFIDENCE',
-        confidence_score: 0.42,
-        message: 'Hình ảnh chưa đủ độ nét hoặc thiếu sáng. Đề nghị chụp lại dưới ánh sáng rõ hoặc nhờ người chăm sóc kiểm tra trực tiếp.'
-      });
+      setVerifyResult(null);
+      showToast(err.message || 'Không thể kiểm tra ảnh. Vui lòng thử lại.', 'error');
     } finally {
       setIsVerifyingPill(false);
     }
@@ -150,9 +155,10 @@ export default function DrugLookup({ elderId = 1 }) {
   const handleScanPrescription = async (fileOrText) => {
     setIsScanningPrescription(true);
     setPrescriptionResult(null);
+    setPrescriptionReviewed(false);
     setBatchAddSuccess('');
     try {
-      const res = await scanPrescription(fileOrText);
+      const res = await scanPrescription(fileOrText, targetElderId);
       setPrescriptionResult(res);
     } catch (err) {
       showToast('Lỗi quét đơn thuốc: ' + (err.message || 'Vui lòng thử lại'), 'error');
@@ -163,7 +169,7 @@ export default function DrugLookup({ elderId = 1 }) {
 
   const handleBatchAddPrescription = async () => {
     if (!prescriptionResult || !prescriptionResult.items) return;
-    const targetElderId = elderId || (currentUser?.role === 'ELDER' ? (currentUser.user_id || currentUser.id) : null);
+    if (!prescriptionReviewed) return;
     if (!targetElderId) {
       showToast('Vui lòng chọn hồ sơ người cao tuổi trước khi lưu đơn thuốc.', 'error');
       return;
@@ -173,7 +179,8 @@ export default function DrugLookup({ elderId = 1 }) {
       const res = await batchAddPrescription({
         elder_id: targetElderId,
         items: prescriptionResult.items,
-        create_schedules: true
+        create_schedules: true,
+        review_confirmed: prescriptionReviewed
       });
       if (res && res.success) {
         setBatchAddSuccess(`${res.message}`);
@@ -247,7 +254,6 @@ export default function DrugLookup({ elderId = 1 }) {
 
   const handleAddToElderSchedule = async () => {
     if (!selectedDrug) return;
-    const targetElderId = elderId || (currentUser?.role === 'ELDER' ? (currentUser.user_id || currentUser.id) : null);
     if (!targetElderId) {
       showToast('Vui lòng chọn hồ sơ người cao tuổi trước khi thêm thuốc.', 'error');
       return;
@@ -859,22 +865,30 @@ export default function DrugLookup({ elderId = 1 }) {
               <div className="p-4 rounded-2xl bg-[#F0FDFA] dark:bg-[#0D9488]/15 border border-[#99F6E4] dark:border-[#0D9488]/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <span className="text-[11px] font-mono font-bold text-[#0F766E] dark:text-[#5EEAD4]">
-                    Đã bóc tách thành công ({prescriptionResult.total_medications} loại thuốc)
+                    Cần đối chiếu với đơn gốc ({prescriptionResult.total_medications} mục thuốc)
                   </span>
                   <p className="text-sm font-bold text-[#0B1F3A] dark:text-white mt-0.5">
-                    {prescriptionResult.hospital_or_clinic} — {prescriptionResult.diagnosis}
+                    {prescriptionResult.message}
                   </p>
                 </div>
                 <button
                   onClick={handleBatchAddPrescription}
-                  disabled={isBatchAdding}
+                  disabled={isBatchAdding || !prescriptionReviewed || prescriptionResult.items.some(item => !item.dosage?.trim() || !item.time_period || !item.standardized_name?.trim())}
                   className="ui-btn-primary text-xs self-start sm:self-auto"
                 >
                   <Plus className="w-4 h-4" />
-                  <span>{isBatchAdding ? 'Đang lưu vào lịch...' : 'Lưu tất cả vào lịch của Bác'}</span>
+                  <span>{isBatchAdding ? 'Đang lưu vào lịch...' : 'Lưu thông tin đã đối chiếu'}</span>
                 </button>
               </div>
 
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={prescriptionReviewed} onChange={event => setPrescriptionReviewed(event.target.checked)} />
+                Tôi đã đối chiếu tên thuốc, liều dùng và cữ uống với đơn gốc.
+              </label>
+              <details className="text-sm">
+                <summary>Nội dung đọc được từ đơn thuốc</summary>
+                <pre className="whitespace-pre-wrap">{prescriptionResult.raw_text}</pre>
+              </details>
               {batchAddSuccess && (
                 <div className="p-3.5 rounded-xl bg-[#F0FDFA] border border-[#99F6E4] text-[#0F766E] text-xs font-bold flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -898,7 +912,10 @@ export default function DrugLookup({ elderId = 1 }) {
                       <tr key={idx} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors">
                         <td className="ui-table-td">
                           <div className="font-bold text-[#0B1F3A] dark:text-white flex items-center gap-1.5">
-                            <span>{item.standardized_name}</span>
+                            <input aria-label={`Tên thuốc ${idx + 1}`} className="w-full border rounded p-1" value={item.standardized_name} onChange={event => {
+                              setPrescriptionReviewed(false);
+                              setPrescriptionResult(prev => ({ ...prev, items: prev.items.map((entry, i) => i === idx ? { ...entry, standardized_name: event.target.value } : entry) }));
+                            }} />
                             {item.is_in_database && (
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#F0FDFA] text-[#0D9488] font-bold">
                                 Đã chuẩn hóa
@@ -908,15 +925,25 @@ export default function DrugLookup({ elderId = 1 }) {
                           <span className="text-[11px] text-slate-500">{item.category}</span>
                         </td>
                         <td className="ui-table-td font-mono font-bold text-[#0B1F3A] dark:text-white">
-                          {item.dosage}
+                          <input aria-label={`Liều dùng ${idx + 1}`} className="w-full border rounded p-1" placeholder="Đối chiếu đơn gốc" value={item.dosage} onChange={event => {
+                            setPrescriptionReviewed(false);
+                            setPrescriptionResult(prev => ({ ...prev, items: prev.items.map((entry, i) => i === idx ? { ...entry, dosage: event.target.value } : entry) }));
+                          }} />
                         </td>
                         <td className="ui-table-td">
-                          <span className="px-2.5 py-1 rounded-md text-[10px] font-bold bg-[#0B1F3A] text-white">
-                            Cữ {item.time_period}
-                          </span>
+                          <select aria-label={`Cữ uống ${idx + 1}`} className="border rounded p-1" value={item.time_period} onChange={event => {
+                            setPrescriptionReviewed(false);
+                            setPrescriptionResult(prev => ({ ...prev, items: prev.items.map((entry, i) => i === idx ? { ...entry, time_period: event.target.value } : entry) }));
+                          }}>
+                            <option value="">Chọn theo đơn</option>
+                            <option>Sáng</option><option>Trưa</option><option>Tối</option>
+                          </select>
                         </td>
                         <td className="ui-table-td text-slate-600 dark:text-slate-300">
-                          {item.instruction}
+                          <input aria-label={`Hướng dẫn ${idx + 1}`} className="w-full border rounded p-1" value={item.instruction} onChange={event => {
+                            setPrescriptionReviewed(false);
+                            setPrescriptionResult(prev => ({ ...prev, items: prev.items.map((entry, i) => i === idx ? { ...entry, instruction: event.target.value } : entry) }));
+                          }} />
                         </td>
                         <td className="ui-table-td text-center font-mono font-bold text-[#0D9488]">
                           {Math.round(item.confidence * 100)}%

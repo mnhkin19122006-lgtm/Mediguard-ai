@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import Column, Integer, String, Boolean, DateTime, ForeignKey, Table
 from sqlalchemy.orm import relationship, validates, object_session
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.database import Base
 
@@ -41,8 +42,18 @@ class User(Base):
     # Phân quyền vai trò: "ELDER" (Người cao tuổi) hoặc "CAREGIVER" (Người chăm sóc)
     role = Column(String, default=Role.CAREGIVER, nullable=False)
     phone_number = Column(String, nullable=True)
+    timezone = Column(String(64), nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=_utcnow, nullable=False)
+
+    @validates("timezone")
+    def _validate_timezone(self, key, value):
+        if value:
+            try:
+                ZoneInfo(value)
+            except ZoneInfoNotFoundError as exc:
+                raise ValueError("Invalid IANA timezone") from exc
+        return value
 
     # Danh sách người cao tuổi mà người chăm sóc này quản lý
     assigned_elders = relationship(
@@ -53,7 +64,7 @@ class User(Base):
         back_populates="caregivers",
     )
 
-    # Chiều ngược lại: những người chăm sóc đang quản lý người cao tuổi này
+    # Những người chăm sóc đang quản lý người cao tuổi này
     caregivers = relationship(
         "User",
         secondary=caregiver_elder_link,
@@ -61,6 +72,9 @@ class User(Base):
         secondaryjoin=lambda: User.id == caregiver_elder_link.c.caregiver_id,
         back_populates="assigned_elders",
     )
+
+    # Occurrences của người cao tuổi này
+    medication_occurrences = relationship("MedicationOccurrence", back_populates="elder")
 
     # ------------------------------------------------------------------
     # Validate dữ liệu

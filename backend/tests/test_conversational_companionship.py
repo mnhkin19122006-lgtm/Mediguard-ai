@@ -1,8 +1,9 @@
 import pytest
 from fastapi.testclient import TestClient
 from main import app
+from tests.auth_helpers import ELDER_HEADERS
 
-client = TestClient(app)
+client = TestClient(app, headers=ELDER_HEADERS)
 
 
 def test_weather_inquiry_has_reasoning_and_weather_info():

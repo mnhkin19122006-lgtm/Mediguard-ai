@@ -3,9 +3,10 @@ import re
 import uuid
 import shutil
 import logging
+from datetime import datetime
 from pathlib import Path
 from typing import Optional, List, Dict
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -13,6 +14,11 @@ from app.database import get_db
 from app.config import CAPTURED_IMAGES_DIR, REF_IMAGES_DIR
 from app.models.medication import Medication
 from app.models.schedule import Schedule
+from app.models.user import User, Role
+from app.core.security import get_current_user, require_caregiver_or_admin, require_elder_access
+from app.core.prescription_ocr import normalize_image, extract_prescription_text
+from app.models.stored_file import StoredFile
+from starlette.concurrency import run_in_threadpool
 
 logger = logging.getLogger(__name__)
 
@@ -375,10 +381,20 @@ class AddToScheduleRequest(BaseModel):
 
 
 @router.post("/add-to-medications")
-def add_drug_to_elder_medications(req: AddToScheduleRequest, db: Session = Depends(get_db)):
+def add_drug_to_elder_medications(
+    req: AddToScheduleRequest,
+    current_user: User = Depends(require_caregiver_or_admin),
+    db: Session = Depends(get_db)
+):
     """
     Tiện ích 1-Click: Thêm ngay thuốc vừa tra cứu vào danh mục thuốc của Bác
     """
+    require_elder_access(req.elder_id, current_user)
+
+    elder = db.query(User).filter(User.id == req.elder_id).first()
+    if not elder:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy người cao tuổi")
+
     drug_found = next((d for d in DRUG_DATABASE if d["id"] == req.drug_id), None)
     if not drug_found:
         raise HTTPException(status_code=404, detail="Không tìm thấy thông tin thuốc trong từ điển")
@@ -433,6 +449,7 @@ class BatchAddPrescriptionRequest(BaseModel):
     elder_id: int
     items: List[PrescriptionItemModel]
     create_schedules: bool = True
+    review_confirmed: bool = False
 
 
 def parse_prescription_text(text: str) -> List[Dict]:
@@ -454,7 +471,7 @@ def parse_prescription_text(text: str) -> List[Dict]:
             continue
 
         # Xác định cữ uống (Sáng / Trưa / Tối / Chiều)
-        time_period = "Sáng"
+        time_period = ""
         if "tối" in lower_line or "chiều" in lower_line:
             time_period = "Tối"
         elif "trưa" in lower_line:
@@ -464,14 +481,16 @@ def parse_prescription_text(text: str) -> List[Dict]:
 
         # Xác định liều dùng (ví dụ: "1 viên", "2 viên", "1/2 viên")
         dosage_match = re.search(r'(\d+(?:\/\d+)?(?:\.\d+)?)\s*(viên|gói|ống|giọt|ml)\b', lower_line)
-        dosage = f"{dosage_match.group(1)} {dosage_match.group(2)}" if dosage_match else "1 viên"
+        dosage = f"{dosage_match.group(1)} {dosage_match.group(2)}" if dosage_match else ""
 
         # Hướng dẫn dùng (Sau ăn, trước ăn, no, đói)
-        instruction = "Uống sau bữa ăn với 1 cốc nước ấm đầy"
+        instruction = ""
         if "trước ăn" in lower_line or "trước khi ăn" in lower_line:
-            instruction = "Uống trước bữa ăn 30 phút"
+            instruction = cleaned_line
         elif "sau ăn no" in lower_line or "sau khi ăn no" in lower_line:
-            instruction = "Uống ngay sau khi ăn no"
+            instruction = cleaned_line
+        elif "sau" in lower_line and "ăn" in lower_line:
+            instruction = cleaned_line
 
         # Tách tên thuốc từ phần đầu của dòng
         raw_name = re.split(r'[:\-–—\(\,]', cleaned_line)[0].strip()
@@ -505,7 +524,7 @@ def parse_prescription_text(text: str) -> List[Dict]:
                 "category": best_match["category"],
                 "dosage": dosage,
                 "time_period": time_period,
-                "instruction": f"{instruction} ({time_period.lower()})",
+                "instruction": instruction,
                 "confidence": round(min(0.98, best_sim), 2),
                 "is_in_database": True,
                 "reference_image": best_match.get("image_url", "").replace("/storage/reference_images/", "") if best_match.get("image_url") else None
@@ -532,6 +551,7 @@ async def scan_prescription(
     file: Optional[UploadFile] = File(None),
     text_content: Optional[str] = Form(None),
     elder_id: Optional[int] = Form(None),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
@@ -541,61 +561,87 @@ async def scan_prescription(
     - Tự động bóc tách tên thuốc, hàm lượng, số lượng, cữ uống (Sáng/Trưa/Tối) và lời dặn.
     - Chuẩn hóa theo danh mục dược phẩm người cao tuổi Việt Nam.
     """
+    if elder_id is not None:
+        require_elder_access(elder_id, current_user)
+
     captured_img_url = None
-    extracted_text = text_content or ""
+    extracted_text = (text_content or "").strip()
+    image_data = None
+    input_source = "text"
 
     if file:
-        ext = Path(file.filename).suffix or ".jpg"
-        filename = f"pres_{uuid.uuid4().hex[:8]}{ext}"
-        dest_path = CAPTURED_IMAGES_DIR / filename
-        with open(dest_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-        captured_img_url = f"/storage/captured_images/{filename}"
-
+        ext = (Path(file.filename or "").suffix or ".jpg").lower()
+        if ext not in [".jpg", ".jpeg", ".png", ".webp"]:
+            raise HTTPException(status_code=400, detail="Định dạng tệp hình ảnh không được hỗ trợ")
+        image_data = normalize_image(await file.read(10 * 1024 * 1024 + 1))
         if not extracted_text:
-            extracted_text = (
-                "1. Amlodipine 5mg: 1 viên - Sáng sau ăn\n"
-                "2. Meloxicam 7.5mg: 1 viên - Trưa sau ăn no\n"
-                "3. Metformin 500mg: 1 viên - Tối sau bữa ăn\n"
-                "4. Carbocistein 250mg: 1 viên - Sáng"
-            )
+            extracted_text = await run_in_threadpool(extract_prescription_text, image_data)
+            input_source = "ocr"
+
+    if not extracted_text:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không thể nhận diện chữ trên đơn thuốc. Vui lòng chụp lại ảnh rõ nét hơn."
+        )
 
     items = parse_prescription_text(extracted_text)
     if not items:
-        items = [
-            {
-                "drug_id": "amlodipine_5mg",
-                "raw_name": "Amlodipine 5mg",
-                "standardized_name": "Amlodipine 5mg",
-                "category": "Thuốc Tim Mạch - Hạ Huyết Áp",
-                "dosage": "1 viên",
-                "time_period": "Sáng",
-                "instruction": "Uống sau khi ăn sáng 30 phút",
-                "confidence": 0.95,
-                "is_in_database": True,
-                "reference_image": "ref_amlodipine.jpg"
-            }
-        ]
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không thể nhận diện chữ trên đơn thuốc. Vui lòng chụp lại ảnh rõ nét hơn."
+        )
+
+    if image_data is not None:
+        filename = f"pres_{uuid.uuid4().hex}.png"
+        dest_path = CAPTURED_IMAGES_DIR / filename
+        dest_path.write_bytes(image_data)
+        db.add(StoredFile(category="captured_images", filename=filename,
+                          owner_user_id=current_user.id,
+                          elder_id=elder_id if elder_id is not None else (current_user.id if current_user.role == Role.ELDER else None)))
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+            dest_path.unlink(missing_ok=True)
+            raise
+        captured_img_url = f"/storage/captured_images/{filename}"
 
     return {
         "success": True,
-        "hospital_or_clinic": "Bệnh viện Lão Khoa Trung Ương / Phòng Khám Chuyên Khoa",
-        "diagnosis": "Tăng huyết áp vô căn, Đái tháo đường Týp 2, Thoái hóa khớp",
+        "hospital_or_clinic": None,
+        "diagnosis": None,
+        "input_source": input_source,
+        "requires_review": True,
         "prescription_image_url": captured_img_url,
         "raw_text": extracted_text,
         "total_medications": len(items),
         "items": items,
-        "message": f"AI đã trích xuất thành công {len(items)} loại thuốc từ đơn thuốc của Bác!"
+        "message": f"Đã đọc được {len(items)} mục thuốc. Vui lòng đối chiếu tên thuốc, liều và thời điểm dùng với đơn gốc trước khi lưu."
     }
 
 
 @router.post("/batch-add-prescription")
-def batch_add_prescription(req: BatchAddPrescriptionRequest, db: Session = Depends(get_db)):
+def batch_add_prescription(
+    req: BatchAddPrescriptionRequest,
+    current_user: User = Depends(require_caregiver_or_admin),
+    db: Session = Depends(get_db)
+):
     """
     Tiện ích 1-Click: Thêm toàn bộ thuốc từ đơn vừa quét vào danh mục và lịch uống của Bác
     """
+    require_elder_access(req.elder_id, current_user)
+
+    elder = db.query(User).filter(User.id == req.elder_id).first()
+    if not elder:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy người cao tuổi")
+
     if not req.items:
         raise HTTPException(status_code=400, detail="Danh sách thuốc trong đơn trống")
+    if not req.review_confirmed:
+        raise HTTPException(400, "Cần xác nhận đã đối chiếu thông tin với đơn gốc trước khi lưu")
+    for item in req.items:
+        if not item.standardized_name.strip() or not item.dosage.strip() or item.time_period not in {"Sáng", "Trưa", "Tối"}:
+            raise HTTPException(400, "Vui lòng kiểm tra và điền đầy đủ tên thuốc, liều dùng và cữ uống")
 
     added_meds = []
     created_periods = set()
@@ -606,8 +652,8 @@ def batch_add_prescription(req: BatchAddPrescriptionRequest, db: Session = Depen
             elder_id=req.elder_id,
             name=item.standardized_name,
             category=item.category,
-            dosage=item.dosage or "1 viên",
-            instruction=item.instruction or f"Uống vào cữ {period_clean} theo đơn bác sĩ",
+            dosage=item.dosage,
+            instruction=item.instruction,
             time_period=period_clean,
             reference_image=item.reference_image
         )
@@ -636,7 +682,8 @@ def batch_add_prescription(req: BatchAddPrescriptionRequest, db: Session = Depen
                     time_period=p,
                     target_time=schedule_times.get(p, "08:00"),
                     is_active=True,
-                    verified_by=1,
+                    verified_by=current_user.id,
+                    verified_at=datetime.utcnow(),
                     notes=f"Lịch tạo tự động từ Đơn thuốc bệnh viện cho cữ {p}"
                 )
                 db.add(new_sch)

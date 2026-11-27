@@ -4,6 +4,7 @@ from main import app
 from app.database import SessionLocal
 from app.models.user import User, Role
 from app.core.security import create_access_token
+from tests.auth_helpers import ELDER_HEADERS, UNLINKED_CAREGIVER_HEADERS
 
 client = TestClient(app)
 
@@ -29,7 +30,7 @@ def test_elder_account_greeting_preserves_name_and_honorific():
         "elder_id": 1,
         "caller_id": 1,
         "message": "Chào cháu"
-    })
+    }, headers=ELDER_HEADERS)
     assert res.status_code == 200
     data = res.json()
     assert data["success"] is True
@@ -45,7 +46,7 @@ def test_caregiver_id7_never_called_bac():
     res = client.post("/api/ai/fast-reply", json={
         "caller_id": 7,
         "message": "Chào bạn"
-    })
+    }, headers=UNLINKED_CAREGIVER_HEADERS)
     assert res.status_code == 200
     data = res.json()
     assert data["success"] is True
@@ -71,7 +72,7 @@ def test_caregiver_id7_never_called_bac():
     res_legacy = client.post("/api/ai/fast-reply", json={
         "elder_id": 7,
         "message": "Chào cháu"
-    })
+    }, headers=UNLINKED_CAREGIVER_HEADERS)
     assert res_legacy.status_code == 200
     reply_legacy = res_legacy.json()["reply"]
     assert "Bác Hà Yến Nhi" not in reply_legacy
@@ -148,7 +149,7 @@ def test_identity_inquiry_for_caregiver_vs_elder():
         "caller_id": 1,
         "elder_id": 1,
         "message": "Cháu là ai thế"
-    })
+    }, headers=ELDER_HEADERS)
     assert res_elder.status_code == 200
     reply_elder = res_elder.json()["reply"]
     assert "Bác Nguyễn Văn Ba" in reply_elder
@@ -158,7 +159,7 @@ def test_identity_inquiry_for_caregiver_vs_elder():
     res_caregiver = client.post("/api/ai/fast-reply", json={
         "caller_id": 7,
         "message": "Bạn là ai"
-    })
+    }, headers=UNLINKED_CAREGIVER_HEADERS)
     assert res_caregiver.status_code == 200
     reply_caregiver = res_caregiver.json()["reply"]
     assert "Bác Hà Yến Nhi" not in reply_caregiver

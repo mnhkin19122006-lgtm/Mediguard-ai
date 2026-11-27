@@ -189,7 +189,7 @@ export default function DashboardHome() {
             <span>Voice Gateway: <strong>Stringee / OmiCall Connected</strong></span>
           </div>
           <div>STT Engine: <strong className="text-white">Deepgram Nova-2 (vi)</strong></div>
-          <div>LLM Triage: <strong className="text-white">Gemini 2.5 Flash / Pro (Deterministic)</strong></div>
+          <div>LLM Triage: <strong className="text-white">Groq AI</strong></div>
         </div>
         <div className="flex items-center gap-2">
           <ShieldCheck className="w-3.5 h-3.5 text-blue-400" />

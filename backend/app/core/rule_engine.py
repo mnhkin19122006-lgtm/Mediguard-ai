@@ -7,6 +7,8 @@ Nhiệm vụ sống còn:
 4. Tuyệt đối không cho phép AI tự suy đoán hay đưa ra lời khuyên y tế.
 """
 
+import unicodedata
+
 # Danh sách cụm từ nguy hiểm và lý do từ chối
 FORBIDDEN_PATTERNS = [
     ("uống bù", "Việc uống bù liều đã quên cần có chỉ định của bác sĩ hoặc sự đồng ý từ người nhà."),
@@ -49,7 +51,10 @@ def evaluate_safety_and_intent(user_text: str) -> dict:
     """
     Phân tích câu nói của người cao tuổi và trả về đánh giá an toàn.
     """
-    text_clean = user_text.lower().strip()
+    text_clean = "".join(
+        char for char in unicodedata.normalize("NFKC", user_text)
+        if unicodedata.category(char) != "Cf"
+    ).lower().strip()
 
     # 1. Kiểm tra các cụm từ bị CẤM (đổi liều, uống bù, tăng liều)
     for pattern, reason in FORBIDDEN_PATTERNS:
@@ -98,11 +103,10 @@ def evaluate_safety_and_intent(user_text: str) -> dict:
             "intent": "CONFIRM_INTAKE",
             "pattern_matched": None,
             "warning_reason": None,
-            "action": "RECORD_INTAKE",
+            "action": "REQUEST_INTAKE_CONFIRMATION",
             "reply_speech": (
-                "Dạ thưa Bác, cháu đã ghi nhận Bác vừa uống thuốc xong rồi ạ! "
-                "Cháu đã cập nhật nhật ký và gửi thông báo an tâm cho con cháu trong gia đình. "
-                "Bác nhớ uống đủ nước ấm và nghỉ ngơi thật thoải mái nhé ạ!"
+                "Cháu đã ghi nhận lời Bác, nhưng chưa xác nhận cữ thuốc. Nếu Bác đã uống, "
+                "Bác vui lòng chọn đúng cữ thuốc và bấm Xác nhận đã uống để ghi nhận ạ."
             )
         }
 

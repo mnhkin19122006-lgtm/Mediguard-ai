@@ -5,7 +5,7 @@
 # ==============================================================================
 
 from datetime import datetime
-from sqlalchemy import Column, String, Integer, Float, DateTime, Boolean, JSON, ForeignKey
+from sqlalchemy import Column, String, Integer, Float, DateTime, Boolean, JSON, ForeignKey, UniqueConstraint
 from app.database import Base
 
 
@@ -23,10 +23,15 @@ class SymptomLog(Base):
     reported_date = Column(String, nullable=False, index=True)
     reported_time = Column(String, nullable=True)
     caregiver_notified = Column(Boolean, default=False)
+    # Client-supplied idempotency key scoped to the elder and entry point.
+    alert_key = Column(String(128), nullable=True)
+    notification_status = Column(String(32), nullable=False, default="UNKNOWN")
     caregiver_confirmed = Column(Boolean, default=False)
     confirmed_by = Column(Integer, nullable=True)
     action_taken = Column(String, nullable=True)
     timestamp = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (UniqueConstraint("elder_id", "alert_key", name="uq_symptom_alert_key"),)
 
     def to_dict(self):
         return {
@@ -38,6 +43,7 @@ class SymptomLog(Base):
             "reported_date": self.reported_date,
             "reported_time": self.reported_time,
             "caregiver_notified": self.caregiver_notified,
+            "notification_status": self.notification_status,
             "caregiver_confirmed": self.caregiver_confirmed,
             "confirmed_by": self.confirmed_by,
             "action_taken": self.action_taken,

@@ -1,4 +1,67 @@
-export const API_BASE = import.meta.env?.VITE_API_BASE_URL || '';
+// Public HTTPS deployments (including Cloudflare Tunnel) proxy /api through the
+// same origin. Native Capacitor builds need VITE_API_BASE_URL set to a public API.
+export const API_BASE = import.meta.env?.VITE_API_BASE_URL || (typeof window !== 'undefined'
+  ? window.location.protocol === 'https:'
+    ? window.location.origin
+    : `http://${window.location.hostname}:8000`
+  : '');
+
+export async function createVisitShare(payload) {
+  const res = await fetch(`${API_BASE}/api/visit-shares/`, {
+    method: 'POST', headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) throw new Error(formatApiError(await res.json().catch(() => ({})), 'Không thể tạo hồ sơ đi khám'));
+  return res.json();
+}
+
+export async function getVisitShare(token) {
+  const res = await fetch(`${API_BASE}/api/visit-shares/public`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token }), cache: 'no-store', referrerPolicy: 'no-referrer'
+  });
+  if (!res.ok) throw new Error(formatApiError(await res.json().catch(() => ({})), 'Mã QR không tồn tại hoặc đã hết hạn'));
+  return res.json();
+}
+
+export async function listVisitShares(elderId) {
+  const res = await fetch(`${API_BASE}/api/visit-shares/?elder_id=${elderId}`, { headers: getAuthHeaders() });
+  if (!res.ok) throw new Error(formatApiError(await res.json().catch(() => ({})), 'Không thể tải mã đã tạo'));
+  return res.json();
+}
+
+export async function getVisitShareQR(token, url) {
+  const res = await fetch(`${API_BASE}/api/visit-shares/qr`, {
+    method: 'POST', headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ token, url })
+  });
+  if (!res.ok) throw new Error(formatApiError(await res.json().catch(() => ({})), 'Không thể tạo mã QR'));
+  return URL.createObjectURL(await res.blob());
+}
+
+export async function revokeVisitShare(id) {
+  const res = await fetch(`${API_BASE}/api/visit-shares/${id}`, { method: 'DELETE', headers: getAuthHeaders() });
+  if (!res.ok) throw new Error(formatApiError(await res.json().catch(() => ({})), 'Không thể thu hồi mã QR'));
+}
+
+function formatApiError(errorData, fallback) {
+  const detail = errorData?.detail;
+  if (typeof detail === 'string' && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        const field = Array.isArray(item?.loc)
+          ? item.loc.filter((part) => part !== 'body').join('.')
+          : '';
+        const message = item?.msg || item?.message || '';
+        return field && message ? `${field}: ${message}` : message;
+      })
+      .filter(Boolean);
+    if (messages.length) return messages.join('; ');
+  }
+  return fallback;
+}
 
 // ==========================================
 // Quản lý Phiên Đăng Nhập (Auth & Session)
@@ -11,7 +74,7 @@ export async function loginUser(username, password) {
   });
   if (!res.ok) {
     const errorData = await res.json().catch(() => ({}));
-    throw new Error(errorData.detail || 'Tên đăng nhập hoặc mật khẩu không chính xác');
+    throw new Error(formatApiError(errorData, 'Tên đăng nhập hoặc mật khẩu không chính xác'));
   }
   return await res.json();
 }
@@ -24,14 +87,27 @@ export async function registerUser(payload) {
   });
   if (!res.ok) {
     const errorData = await res.json().catch(() => ({}));
-    throw new Error(errorData.detail || 'Đăng ký tài khoản không thành công');
+    throw new Error(formatApiError(errorData, 'Đăng ký tài khoản không thành công'));
   }
   return await res.json();
 }
 
+export async function updateMyProfile(payload) {
+  const res = await fetch(`${API_BASE}/api/auth/me`, {
+    method: 'PATCH',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(formatApiError(err, 'Không thể lưu thông tin tài khoản'));
+  }
+  return res.json();
+}
+
 export async function fetchUsers() {
   try {
-    const res = await fetch(`${API_BASE}/api/auth/users`);
+    const res = await fetch(`${API_BASE}/api/auth/users`, { headers: getAuthHeaders() });
     if (!res.ok) return [];
     return await res.json();
   } catch (err) {
@@ -87,6 +163,19 @@ export function clearStoredUser() {
   } catch (e) {}
 }
 
+export async function logoutMediaSession() {
+  await fetch(`${API_BASE}/api/auth/logout`, { method: 'POST', credentials: 'same-origin' });
+}
+
+export async function establishMediaSession() {
+  const res = await fetch(`${API_BASE}/api/auth/media-session`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    credentials: 'same-origin'
+  });
+  if (!res.ok) throw new Error('Không thể mở phiên tải ảnh và âm thanh');
+}
+
 export async function fetchHealth() {
   try {
     const res = await fetch(`${API_BASE}/api/health`);
@@ -97,12 +186,18 @@ export async function fetchHealth() {
   }
 }
 
+export async function fetchReadiness() {
+  const res = await fetch(`${API_BASE}/api/ready`);
+  const data = await res.json().catch(() => ({}));
+  return { ready: res.ok, ...data };
+}
+
 export async function fetchSchedules(elderId = null) {
   const query = elderId ? `?elder_id=${elderId}` : '';
   const res = await fetch(`${API_BASE}/api/schedules/${query}`, { headers: getAuthHeaders() });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Không thể tải danh sách lịch nhắc thuốc');
+    throw new Error(formatApiError(err, 'Không thể tải danh sách lịch nhắc thuốc'));
   }
   return res.json();
 }
@@ -112,7 +207,7 @@ export async function fetchMedications(elderId = null) {
   const res = await fetch(`${API_BASE}/api/medications/${query}`, { headers: getAuthHeaders() });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Không thể tải danh mục thuốc');
+    throw new Error(formatApiError(err, 'Không thể tải danh mục thuốc'));
   }
   return res.json();
 }
@@ -122,7 +217,7 @@ export async function fetchLogs(elderId = null) {
   const res = await fetch(`${API_BASE}/api/logs/${query}`, { headers: getAuthHeaders() });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Không thể tải nhật ký theo dõi');
+    throw new Error(formatApiError(err, 'Không thể tải nhật ký theo dõi'));
   }
   return res.json();
 }
@@ -130,13 +225,7 @@ export async function fetchLogs(elderId = null) {
 export function getMediaUrl(path) {
   if (!path) return '';
   if (path.startsWith('http') || path.startsWith('data:') || path.startsWith('blob:')) return path;
-  const token = getStoredToken();
-  const base = `${API_BASE || ''}${path.startsWith('/') ? '' : '/'}${path}`;
-  if (token && !base.includes('token=')) {
-    const sep = base.includes('?') ? '&' : '?';
-    return `${base}${sep}token=${encodeURIComponent(token)}`;
-  }
-  return base;
+  return `${API_BASE || ''}${path.startsWith('/') ? '' : '/'}${path}`;
 }
 
 export async function createMedication(payload) {
@@ -147,7 +236,7 @@ export async function createMedication(payload) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Không thể tạo thuốc mới');
+    throw new Error(formatApiError(err, 'Không thể tạo thuốc mới'));
   }
   return await res.json();
 }
@@ -162,7 +251,7 @@ export async function uploadMedicationImage(medId, file) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Không thể tải ảnh mẫu tham chiếu');
+    throw new Error(formatApiError(err, 'Không thể tải ảnh mẫu tham chiếu'));
   }
   return await res.json();
 }
@@ -175,7 +264,32 @@ export async function createSchedule(payload) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Không thể tạo lịch nhắc thuốc');
+    throw new Error(formatApiError(err, 'Không thể tạo lịch nhắc thuốc'));
+  }
+  return await res.json();
+}
+
+export async function updateSchedule(scheduleId, payload) {
+  const res = await fetch(`${API_BASE}/api/schedules/${scheduleId}`, {
+    method: 'PUT',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(formatApiError(err, 'Không thể cập nhật lịch nhắc thuốc'));
+  }
+  return await res.json();
+}
+
+export async function deleteSchedule(scheduleId) {
+  const res = await fetch(`${API_BASE}/api/schedules/${scheduleId}`, {
+    method: 'DELETE',
+    headers: getAuthHeaders()
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(formatApiError(err, 'Không thể xóa lịch nhắc thuốc'));
   }
   return await res.json();
 }
@@ -183,11 +297,12 @@ export async function createSchedule(payload) {
 export async function verifyPillImage(formData) {
   const res = await fetch(`${API_BASE}/api/vision/verify`, {
     method: 'POST',
+    headers: getAuthHeaders(),
     body: formData
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Lỗi đối chiếu vỉ thuốc');
+    throw new Error(formatApiError(err, 'Lỗi đối chiếu vỉ thuốc'));
   }
   return await res.json();
 }
@@ -199,19 +314,68 @@ export async function deleteMedication(medId) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Không thể xóa thuốc khỏi danh mục');
+    throw new Error(formatApiError(err, 'Không thể xóa thuốc khỏi danh mục'));
   }
   return await res.json();
 }
 
 export async function fetchElders() {
   try {
-    const res = await fetch(`${API_BASE}/api/auth/elders`);
+    const res = await fetch(`${API_BASE}/api/auth/elders`, { headers: getAuthHeaders() });
     if (!res.ok) return [];
     return await res.json();
   } catch (err) {
     return [];
   }
+}
+
+export async function verifyElderTimezone(elderId, timezone) {
+  const res = await fetch(`${API_BASE}/api/auth/elders/${elderId}/timezone`, {
+    method: 'PATCH',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ timezone })
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(formatApiError(err, 'Không thể xác minh múi giờ'));
+  }
+  return res.json();
+}
+
+
+export async function createLinkedElder(payload) {
+  const res = await fetch(`${API_BASE}/api/auth/elders`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(formatApiError(err, 'Không thể tạo hồ sơ người thân'));
+  }
+  return res.json();
+}
+
+export async function fetchCaregivers(elderId) {
+  const res = await fetch(`${API_BASE}/api/auth/elders/${elderId}/caregivers`, { headers: getAuthHeaders() });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(formatApiError(err, 'Không thể tải danh sách người chăm sóc'));
+  }
+  return res.json();
+}
+
+export async function createLinkedCaregiver(payload) {
+  const res = await fetch(`${API_BASE}/api/auth/caregivers`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(formatApiError(err, 'Không thể thêm người chăm sóc'));
+  }
+  return res.json();
 }
 
 export async function respondSchedule(scheduleId, responseType, speechText = '') {
@@ -222,7 +386,7 @@ export async function respondSchedule(scheduleId, responseType, speechText = '')
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Không thể ghi nhận phản hồi cữ thuốc');
+    throw new Error(formatApiError(err, 'Không thể ghi nhận phản hồi cữ thuốc'));
   }
   return await res.json();
 }
@@ -234,23 +398,25 @@ export async function triggerReminder(scheduleId) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Không thể phát lời nhắc uống thuốc');
+    throw new Error(formatApiError(err, 'Không thể phát lời nhắc uống thuốc'));
   }
   return await res.json();
 }
 
-export async function caregiverConfirm(scheduleId, caregiverId, notes = '') {
+export async function caregiverConfirm(scheduleId, caregiverId, notes = '', familyPinToken = null) {
   if (!caregiverId) {
     throw new Error('Thiếu thông tin người chăm sóc đang đăng nhập');
   }
   const res = await fetch(`${API_BASE}/api/logs/${scheduleId}/caregiver-confirm`, {
     method: 'POST',
-    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    headers: familyPinToken
+      ? { 'Content-Type': 'application/json', Authorization: `Bearer ${familyPinToken}` }
+      : getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ caregiver_id: caregiverId, notes })
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Không thể xác nhận nhật ký an toàn');
+    throw new Error(formatApiError(err, 'Không thể xác nhận nhật ký an toàn'));
   }
   return await res.json();
 }
@@ -291,9 +457,13 @@ export async function processVoiceSpeech(userSpeech, voice = null, rate = null, 
 export async function speakText(text, voice = null, rate = null) {
   const res = await fetch(`${API_BASE}/api/voice/speak`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ text, voice, rate })
   });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(formatApiError(err, 'Không thể tạo giọng đọc'));
+  }
   return res.json();
 }
 
@@ -303,7 +473,7 @@ export async function speakText(text, voice = null, rate = null) {
 export async function fetchZaloMessages(elderId = null) {
   try {
     const query = elderId ? `?elder_id=${elderId}` : '';
-    const res = await fetch(`${API_BASE}/api/zalo/messages${query}`);
+    const res = await fetch(`${API_BASE}/api/zalo/messages${query}`, { headers: getAuthHeaders() });
     if (!res.ok) return [];
     return await res.json();
   } catch (err) {
@@ -315,12 +485,12 @@ export async function fetchZaloMessages(elderId = null) {
 export async function sendZaloPillReport(payload) {
   const res = await fetch(`${API_BASE}/api/zalo/send-report`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload)
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Lỗi gửi báo cáo qua Zalo OA');
+    throw new Error(formatApiError(err, 'Lỗi gửi báo cáo qua Zalo OA'));
   }
   return await res.json();
 }
@@ -328,12 +498,12 @@ export async function sendZaloPillReport(payload) {
 export async function confirmZaloMessage(messageId, caregiverName = 'Người nhà') {
   const res = await fetch(`${API_BASE}/api/zalo/confirm-message/${messageId}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ caregiver_name: caregiverName })
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Không thể xác nhận tin nhắn Zalo');
+    throw new Error(formatApiError(err, 'Không thể xác nhận tin nhắn Zalo'));
   }
   return await res.json();
 }
@@ -341,9 +511,10 @@ export async function confirmZaloMessage(messageId, caregiverName = 'Người nh
 export async function fetchZaloConfig() {
   try {
     const res = await fetch(`${API_BASE}/api/zalo/config`);
+    if (!res.ok) throw new Error('Không thể kiểm tra cấu hình Zalo');
     return await res.json();
   } catch {
-    return { status: 'mock', oa_name: 'MediGuard AI - Chăm Sóc Cha Mẹ' };
+    return { status: 'unavailable', oa_verified: null, oa_name: 'MediGuard AI - Chăm Sóc Cha Mẹ' };
   }
 }
 
@@ -357,7 +528,7 @@ export async function uploadScheduleReferenceImage(scheduleId, file) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Không thể tải ảnh mẫu ngăn thuốc');
+    throw new Error(formatApiError(err, 'Không thể tải ảnh mẫu ngăn thuốc'));
   }
   return await res.json();
 }
@@ -365,11 +536,12 @@ export async function uploadScheduleReferenceImage(scheduleId, file) {
 export async function verifyCompartmentImage(formData) {
   const res = await fetch(`${API_BASE}/api/vision/verify-compartment`, {
     method: 'POST',
+    headers: getAuthHeaders(),
     body: formData
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Lỗi đối chiếu ngăn thuốc từ giá đỡ');
+    throw new Error(formatApiError(err, 'Lỗi đối chiếu ngăn thuốc từ giá đỡ'));
   }
   return await res.json();
 }
@@ -440,6 +612,8 @@ export function connectRealtimeUpdates(onMessage, onStatusChange = null, onPingU
   let isClosedManually = false;
   let reconnectTimer = null;
   let pingInterval = null;
+  let reconnectAttempts = 0;
+  const MAX_RECONNECT_DELAY = 30000;
 
   function sendHeartbeatPing() {
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -451,49 +625,67 @@ export function connectRealtimeUpdates(onMessage, onStatusChange = null, onPingU
   }
 
   function connect() {
+    if (isClosedManually) return;
+    const token = getStoredToken();
+    if (!token) {
+      if (onStatusChange) onStatusChange('disconnected');
+      return;
+    }
     try {
-      ws = new WebSocket(wsUrl);
+      // Fix: Use a unique identifier if needed or ensure clean closure
+      ws = new WebSocket(wsUrl, ['mediguard', `bearer.${token}`]);
 
       ws.onopen = () => {
         if (onStatusChange) onStatusChange('connected');
-        // Gửi ping ngay lập tức để đo RTT khởi đầu
+        reconnectAttempts = 0; // Reset attempts on success
         sendHeartbeatPing();
 
-        // Gửi ping định kỳ mỗi 4s để cập nhật chỉ số Ping cực nhạy ("Max Ping")
         if (pingInterval) clearInterval(pingInterval);
-        pingInterval = setInterval(sendHeartbeatPing, 4000);
+        pingInterval = setInterval(sendHeartbeatPing, 10000); // Increased to 10s to reduce traffic
       };
 
       ws.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data);
-          // Khi nhận pong từ server: tính toán Round-Trip-Time (RTT) tức thì
           if (data.type === 'pong' && data.client_time !== undefined) {
             const rtt = Math.max(1, Math.round(performance.now() - data.client_time));
             setLivePing(rtt);
             if (onPingUpdate) onPingUpdate(rtt);
           }
-          if (onMessage) onMessage(data);
+          const received = onMessage ? onMessage(data) : false;
+          if (received === true && data.type === 'incoming_call' &&
+              Number.isInteger(data.data?.delivery_id) && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'delivery_ack', delivery_id: data.data.delivery_id }));
+          }
         } catch (e) {
           console.warn('Lỗi đọc dữ liệu WebSocket:', e);
         }
       };
 
       ws.onerror = (err) => {
+        // Error event doesn't provide details; close will follow
         if (onStatusChange) onStatusChange('error');
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (onStatusChange) onStatusChange('disconnected');
         if (pingInterval) clearInterval(pingInterval);
+
         if (!isClosedManually) {
-          reconnectTimer = setTimeout(connect, 2000);
+          // Exponential Backoff: 2s, 4s, 8s... up to 30s
+          const delay = Math.min(Math.pow(2, reconnectAttempts) * 1000, MAX_RECONNECT_DELAY);
+          reconnectAttempts++;
+
+          console.log(`WebSocket disconnected (code ${event.code}). Reconnecting in ${delay}ms...`);
+          reconnectTimer = setTimeout(connect, delay);
         }
       };
     } catch (e) {
       if (onStatusChange) onStatusChange('error');
       if (!isClosedManually) {
-        reconnectTimer = setTimeout(connect, 3000);
+        const delay = Math.min(Math.pow(2, reconnectAttempts) * 1000, MAX_RECONNECT_DELAY);
+        reconnectAttempts++;
+        reconnectTimer = setTimeout(connect, delay);
       }
     }
   }
@@ -504,7 +696,10 @@ export function connectRealtimeUpdates(onMessage, onStatusChange = null, onPingU
     isClosedManually = true;
     if (pingInterval) clearInterval(pingInterval);
     if (reconnectTimer) clearTimeout(reconnectTimer);
-    if (ws) ws.close();
+    if (ws) {
+      // Use a standard close code to avoid server-side "abnormal closure" logs
+      ws.close(1000, 'Client intentional close');
+    }
   };
 }
 
@@ -521,7 +716,7 @@ export async function fetchSymptoms(elderId = null, targetDate = null) {
   return await res.json();
 }
 
-export async function reportSymptom(elderId, symptomName, severity = 'Trung bình', description = '', actionTaken = '', source = null) {
+export async function reportSymptom(elderId, symptomName, severity = 'Trung bình', description = '', actionTaken = '', source = null, requestId = null) {
   const res = await fetch(`${API_BASE}/api/symptoms/report`, {
     method: 'POST',
     headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
@@ -531,20 +726,26 @@ export async function reportSymptom(elderId, symptomName, severity = 'Trung bìn
       severity,
       description,
       action_taken: actionTaken,
-      source
+      source,
+      request_id: requestId || crypto.randomUUID()
     })
   });
   if (!res.ok) throw new Error('Lỗi khi ghi nhận triệu chứng');
   return await res.json();
 }
 
-export async function confirmSymptom(symptomId, caregiverId, notes = '') {
+export async function confirmSymptom(symptomId, notes = '', familyPinToken = null) {
   const res = await fetch(`${API_BASE}/api/symptoms/${symptomId}/confirm`, {
     method: 'POST',
-    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ caregiver_id: caregiverId, notes })
+    headers: familyPinToken
+      ? { 'Content-Type': 'application/json', Authorization: `Bearer ${familyPinToken}` }
+      : getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ notes })
   });
-  if (!res.ok) throw new Error('Lỗi khi xác nhận xử lý triệu chứng');
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(formatApiError(err, 'Lỗi khi xác nhận xử lý triệu chứng'));
+  }
   return await res.json();
 }
 
@@ -578,35 +779,48 @@ export async function lookupDrugByImage(file) {
 export async function addDrugToElderMedications(payload) {
   const res = await fetch(`${API_BASE}/api/drugs/add-to-medications`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload)
   });
-  if (!res.ok) throw new Error('Không thể thêm thuốc vào đơn của Bác');
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(formatApiError(err, 'Không thể thêm thuốc vào đơn của Bác'));
+  }
   return await res.json();
 }
 
-export async function scanPrescription(fileOrText) {
+export async function scanPrescription(fileOrText, elderId = null) {
   const formData = new FormData();
   if (typeof fileOrText === 'string') {
     formData.append('text_content', fileOrText);
   } else if (fileOrText instanceof File || fileOrText instanceof Blob) {
     formData.append('file', fileOrText);
   }
+  if (elderId != null) {
+    formData.append('elder_id', String(elderId));
+  }
   const res = await fetch(`${API_BASE}/api/drugs/scan-prescription`, {
     method: 'POST',
+    headers: getAuthHeaders(),
     body: formData
   });
-  if (!res.ok) throw new Error('Không thể quét đơn thuốc');
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(formatApiError(err, 'Không thể quét đơn thuốc'));
+  }
   return await res.json();
 }
 
 export async function batchAddPrescription(payload) {
   const res = await fetch(`${API_BASE}/api/drugs/batch-add-prescription`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload)
   });
-  if (!res.ok) throw new Error('Lỗi khi lưu đơn thuốc vào lịch uống');
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(formatApiError(err, 'Lỗi khi lưu đơn thuốc vào lịch uống'));
+  }
   return await res.json();
 }
 
@@ -655,7 +869,7 @@ export async function fetchCompanionPreferences(elderId, token = null) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Không thể tải sở thích đồng hành');
+    throw new Error(formatApiError(err, 'Không thể tải sở thích đồng hành'));
   }
   return res.json();
 }
@@ -672,7 +886,7 @@ export async function updateCompanionPreferences(payload, token = null) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Không thể cập nhật sở thích đồng hành');
+    throw new Error(formatApiError(err, 'Không thể cập nhật sở thích đồng hành'));
   }
   return res.json();
 }
@@ -687,7 +901,7 @@ export async function deleteCompanionPreferences(elderId, token = null) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Không thể xóa sở thích đồng hành');
+    throw new Error(formatApiError(err, 'Không thể xóa sở thích đồng hành'));
   }
   return res.json();
 }
@@ -702,7 +916,7 @@ export async function clearCompanionSession(elderId, token = null) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Không thể xóa phiên đồng hành');
+    throw new Error(formatApiError(err, 'Không thể xóa phiên đồng hành'));
   }
   return res.json();
 }
@@ -729,7 +943,7 @@ export async function saveLLMConfig(payload) {
 export async function triggerAICall(elderId, scheduleId = null, callType = 'TỰ ĐỘNG THEO LỊCH') {
   const res = await fetch(`${API_BASE}/api/calls/trigger`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       elder_id: elderId,
       schedule_id: scheduleId,
@@ -743,7 +957,7 @@ export async function triggerAICall(elderId, scheduleId = null, callType = 'TỰ
 export async function submitCallResult(payload) {
   const res = await fetch(`${API_BASE}/api/calls/submit-result`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload)
   });
   if (!res.ok) throw new Error('Lỗi gửi kết quả cuộc gọi');
@@ -757,14 +971,14 @@ export async function fetchCallReports({ elderId = null, requiresFollowup = null
   if (handled !== null) params.append('handled', handled);
   params.append('limit', limit);
 
-  const res = await fetch(`${API_BASE}/api/calls/reports?${params.toString()}`);
+  const res = await fetch(`${API_BASE}/api/calls/reports?${params.toString()}`, { headers: getAuthHeaders() });
   if (!res.ok) throw new Error('Lỗi tải danh sách báo cáo cuộc gọi');
   return await res.json();
 }
 
 export async function fetchPendingCallbacks(elderId = null) {
   const query = elderId ? `?elder_id=${elderId}` : '';
-  const res = await fetch(`${API_BASE}/api/calls/callbacks${query}`);
+  const res = await fetch(`${API_BASE}/api/calls/callbacks${query}`, { headers: getAuthHeaders() });
   if (!res.ok) throw new Error('Lỗi tải danh sách cần liên hệ lại');
   return await res.json();
 }
@@ -772,7 +986,7 @@ export async function fetchPendingCallbacks(elderId = null) {
 export async function resolveCallback(reportId, staffNotes, handledByName = 'Nhân viên y tế trực', handledByUserId = null) {
   const res = await fetch(`${API_BASE}/api/calls/resolve-callback/${reportId}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       staff_notes: staffNotes,
       handled_by_name: handledByName,
@@ -784,7 +998,7 @@ export async function resolveCallback(reportId, staffNotes, handledByName = 'Nh�
 }
 
 export async function fetchApprovedQuestions() {
-  const res = await fetch(`${API_BASE}/api/calls/questions`);
+  const res = await fetch(`${API_BASE}/api/calls/questions`, { headers: getAuthHeaders() });
   if (!res.ok) throw new Error('Lỗi tải bộ câu hỏi đã duyệt');
   return await res.json();
 }
@@ -792,7 +1006,7 @@ export async function fetchApprovedQuestions() {
 export async function updateApprovedQuestions(questions) {
   const res = await fetch(`${API_BASE}/api/calls/questions`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ questions })
   });
   if (!res.ok) throw new Error('Lỗi cập nhật bộ câu hỏi');
@@ -801,7 +1015,7 @@ export async function updateApprovedQuestions(questions) {
 
 export async function fetchCallStats(elderId = null) {
   const query = elderId ? `?elder_id=${elderId}` : '';
-  const res = await fetch(`${API_BASE}/api/calls/stats${query}`);
+  const res = await fetch(`${API_BASE}/api/calls/stats${query}`, { headers: getAuthHeaders() });
   if (!res.ok) throw new Error('Lỗi tải thống kê cuộc gọi');
   return await res.json();
 }
@@ -811,15 +1025,18 @@ export async function fetchCallStats(elderId = null) {
 // ==========================================
 export async function fetchTriageTickets(priority = null) {
   const query = priority && priority !== 'ALL' ? `?priority=${priority}` : '';
-  const res = await fetch(`${API_BASE}/api/v1/triage-tickets${query}`);
-  if (!res.ok) throw new Error('Lỗi tải danh sách Triage Tickets');
+  const res = await fetch(`${API_BASE}/api/v1/triage-tickets${query}`, { headers: getAuthHeaders() });
+  if (!res.ok) {
+    const error = await res.json().catch(() => ({}));
+    throw new Error(formatApiError(error, 'Không thể tải phân hệ lâm sàng'));
+  }
   return await res.json();
 }
 
 export async function resolveTriageTicket(ticketId, actionType, resolutionNotes, staffName = 'Điều dưỡng trực', staffUserId = 'user_staff_01') {
   const res = await fetch(`${API_BASE}/api/v1/triage-tickets/${ticketId}/resolve`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       action_type: actionType,
       staff_user_id: staffUserId,

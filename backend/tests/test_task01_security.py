@@ -1,10 +1,12 @@
 import pytest
 import io
 import uuid
+from unittest.mock import patch
 from pathlib import Path
 from datetime import datetime, date
 
 from fastapi.testclient import TestClient
+from jose import jwt
 from main import app
 from app.database import SessionLocal
 from app.models.user import User, Role
@@ -12,8 +14,9 @@ from app.models.medication import Medication
 from app.models.schedule import Schedule
 from app.models.interaction_log import InteractionLog
 from app.models.symptom_log import SymptomLog
-from app.config import STORAGE_DIR, REF_IMAGES_DIR, CAPTURED_IMAGES_DIR
+from app.config import STORAGE_DIR, REF_IMAGES_DIR, CAPTURED_IMAGES_DIR, SECRET_KEY, ALGORITHM
 from app.core.security import get_password_hash, create_access_token
+from app.core import security as security_core
 
 client = TestClient(app)
 
@@ -30,38 +33,36 @@ def sec_env():
     """
     db = SessionLocal()
 
-    # Dọn dẹp dữ liệu kiểm thử cũ nếu có
-    usernames = ["sec_elder_1", "sec_elder_2", "sec_cg_1", "sec_cg_2", "sec_admin"]
-    for u in db.query(User).filter(User.username.in_(usernames)).all():
-        db.delete(u)
-    db.commit()
+    # Dùng danh tính mới mỗi lượt. Audit log là append-only nên không xóa
+    # người dùng/schedule đã được ghi vào DB test.
+    test_run_id = uuid.uuid4().hex[:12]
 
     e1 = User(
-        username="sec_elder_1",
+        username=f"sec_elder_1_{test_run_id}",
         full_name="Bác An (Elder 1)",
         hashed_password=get_password_hash("pass123"),
         role=Role.ELDER
     )
     e2 = User(
-        username="sec_elder_2",
+        username=f"sec_elder_2_{test_run_id}",
         full_name="Bác Bình (Elder 2)",
         hashed_password=get_password_hash("pass123"),
         role=Role.ELDER
     )
     cg1 = User(
-        username="sec_cg_1",
+        username=f"sec_cg_1_{test_run_id}",
         full_name="Chăm sóc Viên 1",
         hashed_password=get_password_hash("pass123"),
         role=Role.CAREGIVER
     )
     cg2 = User(
-        username="sec_cg_2",
+        username=f"sec_cg_2_{test_run_id}",
         full_name="Chăm sóc Viên 2",
         hashed_password=get_password_hash("pass123"),
         role=Role.CAREGIVER
     )
     adm = User(
-        username="sec_admin",
+        username=f"sec_admin_{test_run_id}",
         full_name="Quản Trị Viên",
         hashed_password=get_password_hash("pass123"),
         role=Role.ADMIN
@@ -172,17 +173,13 @@ def sec_env():
         "test_img_path": test_img_path
     }
 
-    # Dọn dẹp sau test
+    # Dọn ảnh test sau khi chạy; record audit và dữ liệu liên quan vẫn ở DB test
+    # vì InteractionLog không được phép xóa.
     try:
         test_img_path.unlink(missing_ok=True)
     except Exception:
         pass
 
-    db_clean = SessionLocal()
-    for u in db_clean.query(User).filter(User.username.in_(usernames)).all():
-        db_clean.delete(u)
-    db_clean.commit()
-    db_clean.close()
     db.close()
 
 
@@ -268,6 +265,105 @@ def test_elder_cannot_confirm_symptoms(sec_env):
     assert res.status_code == 403
 
 
+def test_linked_caregiver_confirms_symptom_from_token(sec_env):
+    symptom_id = sec_env["symp1"].id
+    response = client.post(
+        f"/api/symptoms/{symptom_id}/confirm",
+        json={"notes": "Da goi dien kiem tra"},
+        headers={"Authorization": f"Bearer {sec_env['token_cg1']}"},
+    )
+
+    assert response.status_code == 200
+    symptom = response.json()["symptom"]
+    assert symptom["caregiver_confirmed"] is True
+    assert symptom["confirmed_by"] == sec_env["cg1"].id
+    listed = client.get(
+        f"/api/symptoms/?elder_id={sec_env['e1'].id}",
+        headers={"Authorization": f"Bearer {sec_env['token_cg1']}"},
+    )
+    assert listed.status_code == 200
+    assert next(item for item in listed.json()["symptoms"] if item["id"] == symptom_id)["caregiver_confirmed"] is True
+
+
+def test_family_pin_confirms_only_current_elder_symptom(sec_env, monkeypatch):
+    monkeypatch.setattr(security_core, "CAREGIVER_PIN", "2468")
+    elder_headers = {"Authorization": f"Bearer {sec_env['token_e1']}"}
+    denied = client.post("/api/auth/verify-pin", json={"pin": "0000"}, headers=elder_headers)
+    assert denied.status_code == 403
+
+    verified = client.post("/api/auth/verify-pin", json={"pin": "2468"}, headers=elder_headers)
+    assert verified.status_code == 200
+    family_headers = {"Authorization": f"Bearer {verified.json()['family_token']}"}
+    family_claims = jwt.decode(verified.json()["family_token"], SECRET_KEY, algorithms=[ALGORITHM])
+    assert family_claims["role"] == Role.ELDER
+    assert family_claims["scope"] == "family_pin_confirm"
+    assert client.get("/api/ai/llm-config", headers=family_headers).status_code == 403
+
+    with SessionLocal() as db:
+        other_symptom = SymptomLog(
+            elder_id=sec_env["e2"].id,
+            symptom_name="Test symptom",
+            reported_date=date.today().isoformat(),
+            caregiver_confirmed=False,
+        )
+        db.add(other_symptom)
+        db.commit()
+        other_id = other_symptom.id
+
+    foreign = client.post(f"/api/symptoms/{other_id}/confirm", json={"notes": "Test"}, headers=family_headers)
+    assert foreign.status_code == 403
+
+    symptom_id = sec_env["symp1"].id
+    confirmed = client.post(
+        f"/api/symptoms/{symptom_id}/confirm",
+        json={"notes": "Da goi dien kiem tra"},
+        headers=family_headers,
+    )
+    assert confirmed.status_code == 200
+    assert confirmed.json()["symptom"]["caregiver_confirmed"] is True
+    assert confirmed.json()["symptom"]["confirmed_by"] is None
+    assert "PIN gia đình" in confirmed.json()["symptom"]["action_taken"]
+
+def test_schedule_creation_requires_caregiver_and_explicit_elder_timezone(sec_env, monkeypatch):
+    monkeypatch.delenv("MEDIGUARD_DEFAULT_TIMEZONE", raising=False)
+    elder_id = sec_env["e1"].id
+    caregiver_id = sec_env["cg1"].id
+    elder_headers = {"Authorization": f"Bearer {sec_env['token_e1']}"}
+    caregiver_headers = {"Authorization": f"Bearer {sec_env['token_cg1']}"}
+    foreign_headers = {"Authorization": f"Bearer {sec_env['token_cg2']}"}
+    payload = {
+        "elder_id": elder_id, "time_period": "Tối", "target_time": "20:00",
+        "verified_by": caregiver_id, "notes": "Synthetic prescription verified",
+    }
+
+    assert client.post("/api/schedules/", json=payload, headers=elder_headers).status_code == 403
+    assert client.post("/api/schedules/", json=payload, headers=caregiver_headers).status_code == 422
+    assert client.get(f"/api/schedules/?elder_id={elder_id}", headers=caregiver_headers).status_code == 422
+    zone_url = f"/api/auth/elders/{elder_id}/timezone"
+    assert client.patch(zone_url, json={"timezone": "Asia/Ho_Chi_Minh"}, headers=elder_headers).status_code == 403
+    assert client.patch(zone_url, json={"timezone": "Asia/Ho_Chi_Minh"}, headers=foreign_headers).status_code == 403
+    assert client.patch(zone_url, json={"timezone": "Mars/Unknown"}, headers=caregiver_headers).status_code == 422
+
+    with SessionLocal() as db:
+        from app.models.occurrence import MedicationOccurrence
+        history_before = db.query(MedicationOccurrence).filter_by(elder_id=elder_id).count()
+
+    verified = client.patch(zone_url, json={"timezone": "Asia/Ho_Chi_Minh"}, headers=caregiver_headers)
+    assert verified.status_code == 200
+    assert verified.json()["timezone"] == "Asia/Ho_Chi_Minh"
+    assert client.patch(zone_url, json={"timezone": "UTC"}, headers=caregiver_headers).status_code == 409
+    with SessionLocal() as db:
+        assert db.query(MedicationOccurrence).filter_by(elder_id=elder_id).count() == history_before
+
+    elders = client.get("/api/auth/elders", headers=caregiver_headers)
+    assert elders.status_code == 200
+    assert next(item for item in elders.json() if item["id"] == elder_id)["timezone"] == "Asia/Ho_Chi_Minh"
+    assert client.get(f"/api/schedules/?elder_id={elder_id}", headers=caregiver_headers).status_code == 200
+    created = client.post("/api/schedules/", json=payload, headers=caregiver_headers)
+    assert created.status_code == 200
+    assert created.json()["verified_by"] == caregiver_id
+
+
 def test_elder_cannot_access_or_update_llm_config(sec_env):
     """Người cao tuổi KHÔNG được quyền xem hoặc thay đổi cấu hình API LLM"""
     res_get = client.get(
@@ -282,6 +378,24 @@ def test_elder_cannot_access_or_update_llm_config(sec_env):
         headers={"Authorization": f"Bearer {sec_env['token_e1']}"}
     )
     assert res_post.status_code == 403
+
+
+def test_caregiver_cannot_update_global_llm_config_but_admin_can(sec_env):
+    caregiver_response = client.post(
+        "/api/ai/llm-config",
+        json={"groq_model": "test-model"},
+        headers={"Authorization": f"Bearer {sec_env['token_cg1']}"},
+    )
+    assert caregiver_response.status_code == 403
+
+    with patch("app.api.ai.set_llm_config") as save_config:
+        admin_response = client.post(
+            "/api/ai/llm-config",
+            json={"groq_model": "test-model"},
+            headers={"Authorization": f"Bearer {sec_env['token_adm']}"},
+        )
+    assert admin_response.status_code == 200
+    save_config.assert_called_once()
 
 
 # ==============================================================================
@@ -446,12 +560,14 @@ def test_admin_access_and_llm_config(sec_env):
         assert not cfg_data["gemini_masked"].startswith("AIzaSy") or "..." in cfg_data["gemini_masked"]
 
     # Admin cập nhật cấu hình LLM
-    r_up = client.post(
-        "/api/ai/llm-config",
-        json={"gemini_api_key": "AIzaSySecretTestingKeyForValidation999"},
-        headers={"Authorization": f"Bearer {token_adm}"}
-    )
+    with patch("app.api.ai.set_llm_config") as save_config:
+        r_up = client.post(
+            "/api/ai/llm-config",
+            json={"gemini_api_key": "AIzaSySecretTestingKeyForValidation999"},
+            headers={"Authorization": f"Bearer {token_adm}"}
+        )
     assert r_up.status_code == 200
+    save_config.assert_called_once()
     up_data = r_up.json()
     assert up_data["success"] is True
     assert "AIzaSySecretTestingKeyForValidation999" not in str(up_data)
@@ -494,7 +610,7 @@ def test_storage_path_traversal_blocked(sec_env):
         assert res.status_code in [400, 404], f"Lỗ hổng Path Traversal không bị chặn với payload {payload}"
 
 
-def test_storage_authorization_and_token_query_streaming(sec_env):
+def test_storage_authorization_and_cookie_streaming(sec_env):
     """
     Tải tệp hình ảnh/âm thanh yêu cầu phân quyền sở hữu:
     - Caregiver 2 không được tải ảnh thuốc của Elder 1 (403)
@@ -522,9 +638,17 @@ def test_storage_authorization_and_token_query_streaming(sec_env):
     assert len(res_cg1.content) > 0
 
     # 3. Elder 1 tải qua ?token=... (hỗ trợ hiển thị <img src="..." /> trên giao diện) -> 200 OK
-    res_query = client.get(f"/storage/reference_images/{img_name}?token={token_e1}")
-    assert res_query.status_code == 200
-    assert len(res_query.content) > 0
+    assert client.get(f"/storage/reference_images/{img_name}?token={token_e1}").status_code == 401
+    media_session = client.post(
+        "/api/auth/media-session", headers={"Authorization": f"Bearer {token_e1}"}
+    )
+    assert media_session.status_code == 200
+    res_cookie = client.get(
+        f"/storage/reference_images/{img_name}",
+        cookies={"mediguard_media_session": media_session.cookies["mediguard_media_session"]},
+    )
+    assert res_cookie.status_code == 200
+    assert len(res_cookie.content) > 0
 
 
 # ==============================================================================

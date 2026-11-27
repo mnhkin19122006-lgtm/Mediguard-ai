@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { Lock, X, Delete, KeyRound } from 'lucide-react';
-import { API_BASE } from '../services/api';
+import { Lock, X, Delete } from 'lucide-react';
+import { API_BASE, getAuthHeaders } from '../services/api';
 
 export default function PinModal({ isOpen, onClose, onSuccess }) {
   const [pin, setPin] = useState('');
@@ -51,32 +51,29 @@ export default function PinModal({ isOpen, onClose, onSuccess }) {
     try {
       const res = await fetch(`${API_BASE}/api/auth/verify-pin`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ pin: pinToTest })
       });
-      if (res.ok || pinToTest === '1234') {
+      if (res.ok) {
+        const data = await res.json();
         setPin('');
-        onSuccess();
+        onSuccess(data.family_token);
       } else {
-        setError('Mã PIN chưa chính xác. Vui lòng thử lại.');
+        setError(res.status === 401
+          ? 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.'
+          : res.status === 429
+            ? 'Bạn đã thử PIN quá nhiều lần. Vui lòng thử lại sau 15 phút.'
+          : res.status === 403
+            ? 'Mã PIN chưa chính xác. Vui lòng thử lại.'
+            : 'Không thể xác thực PIN. Vui lòng thử lại sau.');
         setPin('');
       }
     } catch (err) {
-      if (pinToTest === '1234') {
-        setPin('');
-        onSuccess();
-      } else {
-        setError('Không thể kết nối máy chủ');
-        setPin('');
-      }
+      setError('Không thể kết nối máy chủ');
+      setPin('');
     } finally {
       setIsVerifying(false);
     }
-  };
-
-  const handleQuickFill = () => {
-    setPin('1234');
-    verify('1234');
   };
 
   return (
@@ -94,15 +91,11 @@ export default function PinModal({ isOpen, onClose, onSuccess }) {
             <Lock className="w-6 h-6" />
           </div>
           <h3 className="text-xl font-display font-bold text-[#0B1F3A] dark:text-white">
-            Mở Cổng Quản Trị Gia Đình
+            Xác nhận mã PIN gia đình
           </h3>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Nhập mã PIN 4 chữ số dành cho người chăm sóc
+            Nhập mã PIN 4 chữ số để mở hồ sơ gia đình trên thiết bị này.
           </p>
-          <div className="mt-2.5 inline-flex items-center gap-1.5 bg-slate-100 dark:bg-slate-800 text-[#0B1F3A] dark:text-slate-200 px-3 py-1 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700">
-            <KeyRound className="w-3.5 h-3.5 text-[#0D9488]" />
-            <span>Mã PIN demo: <strong className="font-mono text-[#0D9488]">1234</strong></span>
-          </div>
         </div>
 
         <div className="flex justify-center gap-3 mb-5">
@@ -123,39 +116,31 @@ export default function PinModal({ isOpen, onClose, onSuccess }) {
         {error && <p className="text-red-600 dark:text-red-400 text-xs text-center font-semibold mb-3">{error}</p>}
         {isVerifying && <p className="text-[#0D9488] dark:text-[#2DD4BF] text-xs text-center font-semibold mb-3">Đang xác thực...</p>}
 
-        <div className="grid grid-cols-3 gap-2.5">
+        <div className="grid grid-cols-3 gap-3 sm:gap-2.5">
           {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((num) => (
             <button
               key={num}
               onClick={() => handleDigit(num.toString())}
               disabled={isVerifying}
-              className="h-13 rounded-xl bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-700 active:scale-95 text-lg font-mono font-bold text-[#0B1F3A] dark:text-white border border-slate-200 dark:border-slate-700 flex items-center justify-center transition-all disabled:opacity-50 cursor-pointer"
+              className="h-14 sm:h-13 rounded-xl bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-700 active:scale-95 text-xl sm:text-lg font-mono font-bold text-[#0B1F3A] dark:text-white border border-slate-200 dark:border-slate-700 flex items-center justify-center transition-all disabled:opacity-50 cursor-pointer touch-manipulation"
             >
               {num}
             </button>
           ))}
-          <button
-            onClick={handleQuickFill}
-            disabled={isVerifying}
-            className="h-13 rounded-xl bg-[#F0FDFA] dark:bg-[#0D9488]/20 hover:bg-[#CCFBF1] text-xs font-bold text-[#0F766E] dark:text-[#5EEAD4] flex flex-col items-center justify-center transition-colors border border-[#99F6E4] dark:border-[#0D9488]/40 cursor-pointer"
-            title="Điền nhanh 1234"
-          >
-            <span>Điền nhanh</span>
-            <span className="font-mono">1234</span>
-          </button>
+          <div aria-hidden="true" />
           <button
             onClick={() => handleDigit('0')}
             disabled={isVerifying}
-            className="h-13 rounded-xl bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-700 active:scale-95 text-lg font-mono font-bold text-[#0B1F3A] dark:text-white border border-slate-200 dark:border-slate-700 flex items-center justify-center transition-all disabled:opacity-50 cursor-pointer"
+            className="h-14 sm:h-13 rounded-xl bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-700 active:scale-95 text-xl sm:text-lg font-mono font-bold text-[#0B1F3A] dark:text-white border border-slate-200 dark:border-slate-700 flex items-center justify-center transition-all disabled:opacity-50 cursor-pointer touch-manipulation"
           >
             0
           </button>
           <button
             onClick={handleDelete}
             disabled={isVerifying}
-            className="h-13 rounded-xl bg-slate-50 dark:bg-slate-800/80 hover:bg-red-50 dark:hover:bg-red-950/40 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 flex items-center justify-center transition-all disabled:opacity-50 cursor-pointer"
+            className="h-14 sm:h-13 rounded-xl bg-slate-50 dark:bg-slate-800/80 hover:bg-red-50 dark:hover:bg-red-950/40 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 flex items-center justify-center transition-all disabled:opacity-50 cursor-pointer touch-manipulation"
           >
-            <Delete className="w-5 h-5" />
+            <Delete className="w-6 h-6 sm:w-5 sm:h-5" />
           </button>
         </div>
       </div>

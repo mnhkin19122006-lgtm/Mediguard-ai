@@ -13,6 +13,13 @@ class ScheduleCreate(ScheduleBase):
     # BẮT BUỘC phải có người chăm sóc xác minh khi tạo lịch
     verified_by: int = Field(..., description="ID người chăm sóc chịu trách nhiệm kiểm tra đơn thuốc")
 
+class ScheduleUpdate(BaseModel):
+    time_period: Optional[str] = None
+    target_time: Optional[str] = None
+    notes: Optional[str] = None
+    compartment_number: Optional[int] = None
+    is_active: Optional[bool] = None
+
 class ScheduleResponse(ScheduleBase):
     id: int
     elder_id: int

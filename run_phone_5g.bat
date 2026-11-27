@@ -5,6 +5,17 @@ echo ===================================================================
 echo      MEDIGUARD AI - KHOI DONG TRUY CAP 5G / MANG DI DONG
 echo ===================================================================
 
+echo [0/3] Kiem tra va cap nhat SQLite schema...
+pushd "%~dp0backend"
+python -m alembic upgrade head
+if errorlevel 1 (
+    popd
+    echo Loi migration SQLite. Backend va tunnel chua duoc khoi dong; kiem tra CSDL va sao luu truoc khi thu lai.
+    pause
+    exit /b 1
+)
+popd
+
 echo [1/3] Dang bat Backend FastAPI (Port 8000)...
 start "MediGuard Backend" cmd /k "chcp 65001 > nul && cd /d %~dp0backend && set "PYTHONIOENCODING=utf-8" && set "PYTHONUTF8=1" && python -X utf8 main.py"
 

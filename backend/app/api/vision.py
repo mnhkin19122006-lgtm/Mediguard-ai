@@ -11,6 +11,8 @@ from app.vision.matcher import verify_pill_image, resolve_reference_image_filena
 from app.core.notifier import alert_caregiver
 from app.core.zalo_service import zalo_service
 from app.api.websocket import notify_realtime_update
+from app.core.security import get_current_user, require_elder_access
+from app.models.stored_file import StoredFile
 
 router = APIRouter(prefix="/api/vision", tags=["Computer Vision - Pill Verification"])
 
@@ -20,7 +22,8 @@ async def verify_pill(
     medication_id: int = Form(...),
     schedule_id: Optional[int] = Form(None),
     file: UploadFile = File(...),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
 ):
     """
     Nhận ảnh chụp viên thuốc và đối chiếu với mẫu tham chiếu của thuốc được chọn.
@@ -33,7 +36,14 @@ async def verify_pill(
     if not med:
         raise HTTPException(status_code=404, detail="Không tìm thấy thông tin thuốc")
 
-    file_bytes = await file.read()
+    require_elder_access(med.elder_id, current_user)
+    sch = db.get(Schedule, schedule_id) if schedule_id is not None else None
+    if schedule_id is not None and (sch is None or sch.elder_id != med.elder_id):
+        raise HTTPException(403, "Thuốc và lịch không thuộc cùng người cao tuổi")
+
+    file_bytes = await file.read(10 * 1024 * 1024 + 1)
+    if len(file_bytes) > 10 * 1024 * 1024:
+        raise HTTPException(413, "Ảnh vượt quá 10 MB")
     if not file_bytes:
         raise HTTPException(status_code=400, detail="File ảnh tải lên rỗng")
 
@@ -42,6 +52,9 @@ async def verify_pill(
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
 
+    db.add(StoredFile(category="uploaded_checks", filename=temp_path.name,
+                      owner_user_id=current_user.id, elder_id=med.elder_id))
+    db.commit()
     # Xác định ảnh mẫu từ thuốc hoặc từ lịch uống thuốc hoặc từ tên thuốc
     ref_filename = med.reference_image
     sch = None
@@ -79,6 +92,7 @@ async def verify_pill(
         "vision_verified",
         {
             "medication_id": med.id,
+            "elder_id": med.elder_id,
             "medication_name": med.name,
             "schedule_id": schedule_id,
             "status": result["status"],
@@ -98,11 +112,12 @@ async def verify_pill(
 @router.post("/verify-compartment")
 async def verify_compartment(
     schedule_id: int = Form(...),
-    elder_id: int = Form(1),
+    elder_id: Optional[int] = Form(None),
     elder_speech: Optional[str] = Form(""),
     send_to_zalo: Optional[str] = Form("true"),
     file: UploadFile = File(...),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
 ):
     """
     Đối chiếu ảnh chụp ngăn thuốc tự động từ Camera Giá Đỡ (Zero-Touch Stand Mode)
@@ -111,8 +126,14 @@ async def verify_compartment(
     sch = db.query(Schedule).filter(Schedule.id == schedule_id).first()
     if not sch:
         raise HTTPException(status_code=404, detail="Không tìm thấy lịch uống thuốc")
+    require_elder_access(sch.elder_id, current_user)
+    if elder_id is not None and elder_id != sch.elder_id:
+        raise HTTPException(403, "Lịch thuốc không thuộc người cao tuổi này")
+    elder_id = sch.elder_id
 
-    file_bytes = await file.read()
+    file_bytes = await file.read(10 * 1024 * 1024 + 1)
+    if len(file_bytes) > 10 * 1024 * 1024:
+        raise HTTPException(413, "Ảnh vượt quá 10 MB")
     if not file_bytes:
         raise HTTPException(status_code=400, detail="File ảnh tải lên rỗng")
 
@@ -121,6 +142,9 @@ async def verify_compartment(
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
 
+    db.add(StoredFile(category="uploaded_checks", filename=temp_path.name,
+                      owner_user_id=current_user.id, elder_id=elder_id))
+    db.commit()
     # Tìm ảnh mẫu của ngăn thuốc hoặc của viên thuốc đầu tiên trong cữ
     ref_filename = sch.reference_image
     meds = db.query(Medication).filter(
@@ -170,7 +194,7 @@ async def verify_compartment(
             reference_image_url=ref_url,
             cv_status=result["status"],
             confidence_score=result["confidence_score"],
-            elder_speech=elder_speech or "Dạ, Bác đã uống xong thuốc cữ này rồi con nhé!",
+            elder_speech=elder_speech or "",
             notes=f"Camera giá đỡ chụp lúc {datetime.now().strftime('%H:%M')} - {result['label']}"
         )
 

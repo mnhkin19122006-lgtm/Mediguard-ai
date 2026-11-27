@@ -1,4 +1,5 @@
 from app.models.user import User
+from tests.auth_helpers import ELDER_HEADERS
 from app.core.security import create_access_token
 
 def _get_auth_headers(user_id=1):
@@ -22,7 +23,7 @@ from app.database import SessionLocal
 from app.models.symptom_log import SymptomLog
 from app.models.user import User
 
-client = TestClient(app)
+client = TestClient(app, headers=ELDER_HEADERS)
 
 
 def test_fast_ai_reply_normal():
@@ -145,7 +146,8 @@ def test_report_symptom_text_input():
     assert data["symptom"]["symptom_name"] == "Đau mỏi khớp vai gáy"
     assert data["symptom"]["severity"] == "Nhẹ"
     assert data["symptom"]["action_taken"].startswith("Nguồn ghi nhận: Văn bản.")
-    assert data["caregiver_notified"] is True
+    assert data["caregiver_notified"] is False
+    assert data["notification_status"] in ("FAILED", "UNKNOWN")
 
 
 def test_report_symptom_long_text_not_labelled_as_voice():
@@ -174,7 +176,11 @@ def test_scan_prescription_text():
     4. Carbocistein 250mg: 2 viên - Sáng, Tối
     Lời dặn: Tái khám sau 1 tháng
     """
-    res = client.post("/api/drugs/scan-prescription", data={"text_content": pres_text})
+    res = client.post(
+        "/api/drugs/scan-prescription",
+        data={"text_content": pres_text, "elder_id": "1"},
+        headers=_get_auth_headers(1)
+    )
     assert res.status_code == 200
     data = res.json()
     assert data["success"] is True

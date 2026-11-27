@@ -5,7 +5,9 @@
 
 from typing import List, Optional
 from datetime import datetime, timedelta
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Depends
+from app.core.security import require_admin
+from app.models.user import User
 from ...schemas.triage_schema import (
     TriageTicketResponse,
     ActionResolutionRequest,
@@ -77,7 +79,7 @@ async def list_triage_tickets(priority: Optional[TriageLevel] = Query(None)):
 
 
 @router.post("/triage-tickets/{ticket_id}/resolve")
-async def resolve_ticket(ticket_id: str, request: ActionResolutionRequest):
+async def resolve_ticket(ticket_id: str, request: ActionResolutionRequest, current_user: User = Depends(require_admin)):
     """
     Bắt buộc nhân viên y tế xác nhận kết quả xử lý lâm sàng (Closed-Loop Resolution)
     trước khi đóng phiếu cảnh báo.
@@ -88,7 +90,7 @@ async def resolve_ticket(ticket_id: str, request: ActionResolutionRequest):
 
     ticket["status"] = TicketStatus.RESOLVED if request.action_type != "code_red" else TicketStatus.ESCALATED
     ticket["resolved_at"] = datetime.utcnow()
-    ticket["resolution_notes"] = f"[{request.staff_name}] {request.action_type}: {request.resolution_notes}"
+    ticket["resolution_notes"] = f"[{current_user.full_name}] {request.action_type}: {request.resolution_notes}"
 
     # Bắn sự kiện cập nhật trạng thái tới tất cả client
     await ticket_dispatcher.broadcast_ticket_event("TICKET_RESOLVED", ticket)

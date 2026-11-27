@@ -90,7 +90,8 @@ export const TriageBoard: React.FC<TriageBoardProps> = ({
   onSelectTicket: propOnSelectTicket,
   onOpenResolveModal: propOnOpenResolveModal
 }) => {
-  const [internalTickets, setInternalTickets] = useState<TriageTicketItem[]>(DEFAULT_FALLBACK_TICKETS);
+  const [internalTickets, setInternalTickets] = useState<TriageTicketItem[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [selectedFilter, setSelectedFilter] = useState<string>('ALL');
 
@@ -100,15 +101,17 @@ export const TriageBoard: React.FC<TriageBoardProps> = ({
 
   const loadTickets = async () => {
     setIsLoading(true);
+    setLoadError(null);
     try {
       const data = await fetchTriageTickets();
       if (Array.isArray(data) && data.length > 0) {
         setInternalTickets(data);
       } else {
-        setInternalTickets(DEFAULT_FALLBACK_TICKETS);
+        setInternalTickets([]);
       }
     } catch (err) {
-      setInternalTickets(DEFAULT_FALLBACK_TICKETS);
+      setInternalTickets([]);
+      setLoadError(err instanceof Error ? err.message : 'Không thể tải dữ liệu lâm sàng');
     } finally {
       setIsLoading(false);
     }
@@ -159,22 +162,25 @@ export const TriageBoard: React.FC<TriageBoardProps> = ({
 
   const handleSubmitResolution = async (ticketId: string, actionType: string, notes: string) => {
     try {
-      await resolveTriageTicket(ticketId, actionType, notes).catch(() => {});
-      setToastMessage(`Ca ${ticketId} đã được xử lý đóng hồ sơ (Closed-Loop) an toàn.`);
+      const result = await resolveTriageTicket(ticketId, actionType, notes);
+      setToastMessage(`Đã cập nhật ca minh họa ${ticketId}.`);
       setInternalTickets((prev) =>
         prev.map((t) =>
-          t.ticket_id === ticketId ? { ...t, status: 'RESOLVED', resolution_notes: notes } : t
+          t.ticket_id === ticketId ? { ...t, status: result.status, resolution_notes: notes } : t
         )
       );
       setTimeout(() => setToastMessage(null), 5000);
     } catch (err) {
-      setToastMessage('Đã lưu kết quả xử lý cục bộ cho ca ' + ticketId);
+      setToastMessage('Không lưu được kết quả. Vui lòng thử lại.');
       setTimeout(() => setToastMessage(null), 4000);
     }
   };
 
   return (
     <div className="w-full flex flex-col gap-5">
+      <p role="status" className="p-4 rounded-xl bg-amber-50 text-amber-900 border border-amber-200">
+        {loadError || 'Phân hệ minh họa: dữ liệu mẫu, không dùng để theo dõi hoặc xử lý ca bệnh thật.'}
+      </p>
       {toastMessage && (
         <div className="p-4 rounded-xl bg-[#0B1F3A] text-white font-semibold text-xs sm:text-sm shadow-saas-md flex items-center justify-between border border-[#0D9488]/40">
           <div className="flex items-center gap-2">

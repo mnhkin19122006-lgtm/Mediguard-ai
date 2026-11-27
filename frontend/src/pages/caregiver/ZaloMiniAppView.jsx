@@ -23,6 +23,7 @@ import {
 import {
   fetchSchedules,
   fetchZaloMessages,
+  fetchZaloConfig,
   sendZaloPillReport,
   confirmZaloMessage,
   caregiverConfirm,
@@ -31,6 +32,7 @@ import {
   getMediaUrl
 } from '../../services/api';
 import { playChimeSound } from '../../utils/soundEffects';
+import { zaloMessageStatus, zaloConfigStatus } from '../../utils/zaloStatus';
 
 function ZaloBadgeIcon({ className = 'w-4 h-4' }) {
   return (
@@ -52,7 +54,7 @@ export default function ZaloMiniAppView({ elderId = null, currentUser = null }) 
   const [uploadingScheduleId, setUploadingScheduleId] = useState(null);
   const [selectedPhotoModal, setSelectedPhotoModal] = useState(null);
   const [toastMessage, setToastMessage] = useState(null);
-  const [callingElder, setCallingElder] = useState(false);
+  const [zaloConfig, setZaloConfig] = useState(null);
   const fileInputRef = useRef(null);
   const [currentUploadTarget, setCurrentUploadTarget] = useState(null);
 
@@ -65,12 +67,14 @@ export default function ZaloMiniAppView({ elderId = null, currentUser = null }) 
 
   const loadData = async () => {
     try {
-      const [schData, msgs] = await Promise.all([
+      const [schData, msgs, config] = await Promise.all([
         fetchSchedules(activeElderId),
-        fetchZaloMessages(activeElderId)
+        fetchZaloMessages(activeElderId),
+        fetchZaloConfig()
       ]);
       setSchedules(Array.isArray(schData) ? schData : []);
       setZaloMessages(Array.isArray(msgs) ? msgs : []);
+      setZaloConfig(config);
     } catch (err) {
       console.warn('Lỗi tải dữ liệu Zalo Mini App:', err);
     } finally {
@@ -85,6 +89,7 @@ export default function ZaloMiniAppView({ elderId = null, currentUser = null }) 
       if (
         [
           'zalo_message_sent',
+          'zalo_message_updated',
           'zalo_message_confirmed',
           'device_recorded',
           'elder_responded',
@@ -95,7 +100,7 @@ export default function ZaloMiniAppView({ elderId = null, currentUser = null }) 
         loadData();
         if (msg.type === 'zalo_message_sent') {
           playChimeSound();
-          showToast('Tin nhắn Zalo OA mới: Báo cáo ảnh chụp ngăn thuốc của Bác!', 'info');
+          showToast('Zalo đã chấp nhận gửi báo cáo; chưa xác nhận người nhận đã nhận.', 'info');
         }
       }
     });
@@ -129,12 +134,16 @@ export default function ZaloMiniAppView({ elderId = null, currentUser = null }) 
   };
 
   const handleConfirmZaloMessage = async (msgId, scheduleId) => {
+    if (scheduleId && !currentUser?.user_id) {
+      showToast('Không xác định được người chăm sóc đang đăng nhập. Vui lòng đăng nhập lại.', 'error');
+      return;
+    }
     try {
-      await confirmZaloMessage(msgId, currentUser?.full_name || 'Nguyễn Văn Nam (Con trai)');
+      await confirmZaloMessage(msgId, currentUser?.full_name || 'Người nhà');
       if (scheduleId) {
-        await caregiverConfirm(scheduleId, currentUser?.user_id, 'Con đã xác nhận an tâm qua tin nhắn Zalo');
+        await caregiverConfirm(scheduleId, currentUser.user_id, 'Con đã xác nhận an tâm trong MediGuard');
       }
-      showToast('Đã xác nhận an tâm qua Zalo! Hệ thống đã ghi nhật ký y tế.');
+      showToast('Đã xác nhận trong MediGuard và ghi nhật ký theo dõi.');
       await loadData();
     } catch (err) {
       showToast('Lỗi xác nhận: ' + (err.message || 'Vui lòng thử lại'), 'error');
@@ -142,27 +151,32 @@ export default function ZaloMiniAppView({ elderId = null, currentUser = null }) 
   };
 
   const handleSendTestZaloReport = async () => {
+    if (zaloConfig?.status !== 'configured') {
+      showToast('Chưa cấu hình Zalo OA và người nhận trên máy chủ.', 'error');
+      return;
+    }
+    if (!activeElderId) {
+      showToast('Vui lòng chọn hồ sơ người cao tuổi trước khi gửi.', 'error');
+      return;
+    }
     try {
-      showToast('Đang gửi ảnh chụp ngăn thuốc từ giá đỡ vào tin nhắn Zalo...', 'info');
+      showToast('Đang gửi báo cáo kiểm tra kết nối Zalo...', 'info');
       await sendZaloPillReport({
-        elder_name: 'Bác Nguyễn Văn Ba (72 tuổi)',
         elder_id: activeElderId,
-        schedule_id: schedules[0]?.id || 1,
-        time_period: 'Sáng',
-        target_time: '07:30',
-        medications: ['Amlodipine 5mg (1 viên)', 'Ginkgo Biloba (1 viên)'],
-        captured_image_url: '/storage/reference_images/ref_amlodipine.jpg',
-        reference_image_url: '/storage/reference_images/ref_amlodipine.jpg',
-        cv_status: 'MATCHED',
-        confidence_score: 0.96,
-        elder_speech: 'Dạ, Bác đã uống xong thuốc cữ sáng rồi con nhé!',
-        notes: 'Chụp tự động từ camera giá đỡ (Zero-touch Stand Mode) & nhận diện giọng nói Bác.'
+        schedule_id: schedules[0]?.id || null,
+        time_period: schedules[0]?.time_period || 'Kiểm tra',
+        target_time: schedules[0]?.target_time || '',
+        medications: [],
+        cv_status: 'UNVERIFIED',
+        confidence_score: 0,
+        notes: 'TIN KIỂM TRA KẾT NỐI — không xác nhận việc uống thuốc hay kết quả camera.'
       });
       playChimeSound();
-      showToast('Đã gửi báo cáo kèm ảnh ngăn thuốc thẳng qua tin nhắn Zalo!');
+      showToast('Zalo đã chấp nhận gửi báo cáo; chưa xác nhận người nhận đã nhận.');
       await loadData();
     } catch (err) {
       showToast('Lỗi gửi tin nhắn Zalo: ' + (err.message || 'Vui lòng thử lại'), 'error');
+      await loadData();
     }
   };
 
@@ -224,18 +238,19 @@ export default function ZaloMiniAppView({ elderId = null, currentUser = null }) 
             <h2 className="text-xl sm:text-2xl font-display font-bold text-white tracking-tight flex flex-wrap items-center gap-2.5">
               <span>Cổng Zalo chăm sóc cha mẹ</span>
               <span className="text-[11px] px-2.5 py-0.5 rounded-md bg-amber-400 text-[#0B1F3A] font-mono font-bold">
-                TÍCH VÀNG OA
+                {zaloConfigStatus(zaloConfig)}
               </span>
             </h2>
             <p className="text-xs sm:text-sm text-slate-300 max-w-2xl leading-relaxed">
-              Con cái chia thuốc vào khay và chụp ảnh mẫu tham chiếu. Nhận ảnh chụp ngăn thuốc thực tế từ camera giá đỡ của Bác gửi thẳng qua tin nhắn Zalo OA kèm nút duyệt 1 chạm.
+              Theo dõi báo cáo cữ thuốc và kết quả gửi Zalo. Xem ảnh đối chiếu và xác nhận chăm sóc trong MediGuard.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               onClick={handleSendTestZaloReport}
-              className="ui-btn-primary text-xs sm:text-sm cursor-pointer"
+              disabled={zaloConfig?.status !== 'configured'}
+              className="ui-btn-primary text-xs sm:text-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Send className="w-4 h-4" />
               <span>Gửi thử báo cáo sang Zalo</span>
@@ -496,24 +511,21 @@ export default function ZaloMiniAppView({ elderId = null, currentUser = null }) 
                   <div className="flex items-center gap-2.5">
                     <div className="relative">
                       <ZaloBadgeIcon className="w-9 h-9 text-sm" />
-                      <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white absolute bottom-0 right-0" />
                     </div>
                     <div>
                       <h4 className="text-xs font-bold text-[#0B1F3A] dark:text-white flex items-center gap-1.5">
                         <span>MediGuard AI Care</span>
-                        <span className="w-3.5 h-3.5 bg-amber-400 text-[#0B1F3A] text-[8px] rounded-full flex items-center justify-center font-bold">
-                          ✓
-                        </span>
                       </h4>
                       <p className="text-[11px] text-[#0D9488] dark:text-[#2DD4BF] font-semibold">
-                        Official Account • Đang kết nối
+                        {zaloConfigStatus(zaloConfig)}
                       </p>
                     </div>
                   </div>
 
                   <button
                     onClick={handleSendTestZaloReport}
-                    className="ui-btn-subtle text-xs py-1.5 px-3"
+                    disabled={zaloConfig?.status !== 'configured'}
+                    className="ui-btn-subtle text-xs py-1.5 px-3 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <Send className="w-3.5 h-3.5" />
                     <span>Gửi mẫu thử</span>
@@ -527,7 +539,8 @@ export default function ZaloMiniAppView({ elderId = null, currentUser = null }) 
                       <p className="font-semibold text-[#0B1F3A] dark:text-white">Chưa có tin nhắn Zalo OA nào</p>
                       <button
                         onClick={handleSendTestZaloReport}
-                        className="mt-3 ui-btn-primary text-xs py-2 px-4"
+                        disabled={zaloConfig?.status !== 'configured'}
+                        className="mt-3 ui-btn-primary text-xs py-2 px-4 disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         Gửi tin nhắn báo cáo thử nghiệm
                       </button>
@@ -561,6 +574,10 @@ export default function ZaloMiniAppView({ elderId = null, currentUser = null }) 
                               <p className="text-sm font-bold text-[#0B1F3A] dark:text-white">
                                 {msg.elder_name}
                               </p>
+                              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1" role="status">
+                                {zaloMessageStatus(msg.status)}
+                              </p>
+                              {msg.error_detail && <p className="text-xs text-red-600 mt-1">{msg.error_detail}</p>}
                               <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5 flex items-center gap-1.5">
                                 <Pill className="w-3.5 h-3.5 text-[#0D9488] shrink-0" />
                                 <span>{Array.isArray(msg.medications) ? msg.medications.join(', ') : msg.medications}</span>
@@ -646,11 +663,11 @@ export default function ZaloMiniAppView({ elderId = null, currentUser = null }) 
                               )}
 
                               <button
-                                onClick={() => setCallingElder(true)}
+                                onClick={() => showToast('Ứng dụng chưa hỗ trợ cuộc gọi Zalo. Vui lòng gọi trực tiếp trong Zalo.', 'info')}
                                 className="ui-btn-secondary text-xs py-2.5 px-3"
                               >
                                 <PhoneCall className="w-3.5 h-3.5 text-[#0D9488]" />
-                                <span>Gọi Zalo</span>
+                                <span>Gọi Zalo (chưa hỗ trợ)</span>
                               </button>
                             </div>
                           </div>
@@ -757,21 +774,26 @@ export default function ZaloMiniAppView({ elderId = null, currentUser = null }) 
                   </h4>
 
                   <div className="space-y-2 text-slate-600 dark:text-slate-300">
+                    {zaloConfig?.missing?.length > 0 && (
+                      <p className="rounded-lg bg-amber-50 p-3 text-amber-900">
+                        Còn thiếu trong cấu hình máy chủ: {zaloConfig.missing.join(', ')}. Không nhập token vào giao diện này.
+                      </p>
+                    )}
                     <div className="flex justify-between py-1.5 border-b border-slate-100 dark:border-slate-800">
                       <span>Tên Official Account:</span>
-                      <span className="font-bold text-[#0B1F3A] dark:text-white">MediGuard AI Care [Tích Vàng]</span>
+                      <span className="font-bold text-[#0B1F3A] dark:text-white">{zaloConfig?.oa_name || 'Chưa xác định'}</span>
                     </div>
                     <div className="flex justify-between py-1.5 border-b border-slate-100 dark:border-slate-800">
                       <span>Zalo OA ID:</span>
-                      <span className="font-mono font-bold">382910482910482</span>
+                      <span className="font-mono font-bold">{zaloConfig?.zalo_oa_id || 'Chưa cấu hình'}</span>
                     </div>
                     <div className="flex justify-between py-1.5 border-b border-slate-100 dark:border-slate-800">
-                      <span>Số điện thoại nhận Zalo:</span>
-                      <span className="font-mono font-bold text-[#0D9488]">0987 654 321 (Anh Nam)</span>
+                      <span>Kết nối Zalo:</span>
+                      <span className="font-bold">{zaloConfigStatus(zaloConfig)}</span>
                     </div>
                     <div className="flex justify-between py-1.5">
                       <span>Trạng thái Webhook:</span>
-                      <span className="text-emerald-600 font-bold">● Đang kết nối tức thời</span>
+                      <span className="font-bold">Chưa tích hợp</span>
                     </div>
                   </div>
                 </div>
@@ -781,8 +803,8 @@ export default function ZaloMiniAppView({ elderId = null, currentUser = null }) 
                     Lợi ích tích hợp Zalo Mini App tại Việt Nam:
                   </h5>
                   <ul className="list-disc list-inside space-y-1 text-xs">
-                    <li>Người nhà không cần cài thêm ứng dụng riêng, mở Zalo xem ngay.</li>
-                    <li>Ảnh chụp ngăn thuốc gửi thẳng vào tin nhắn Zalo kèm nút duyệt 1 chạm.</li>
+                    <li>Nhận báo cáo văn bản trong Zalo khi đã cấu hình kết nối và người nhận.</li>
+                    <li>Tin nhắn Zalo chứa nội dung báo cáo; ảnh đối chiếu được xem trong MediGuard.</li>
                     <li>Thông báo chuông Zalo quen thuộc khi đến cữ thuốc của Bác.</li>
                   </ul>
                 </div>
@@ -860,35 +882,6 @@ export default function ZaloMiniAppView({ elderId = null, currentUser = null }) 
         </div>
       )}
 
-      {/* Modal Giả Lập Gọi Zalo Cho Bác */}
-      {callingElder && (
-        <div className="fixed inset-0 z-50 bg-[#0B1F3A]/80 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-[#0B1F3A] text-white rounded-3xl max-w-xs w-full p-6 text-center space-y-5 shadow-saas-lg border border-slate-700">
-            <div className="relative w-20 h-20 mx-auto rounded-full bg-[#0D9488]/20 p-2 flex items-center justify-center animate-pulse">
-              <div className="w-16 h-16 rounded-full bg-[#0D9488] flex items-center justify-center font-display font-bold text-xl text-white">
-                Ba
-              </div>
-            </div>
-
-            <div>
-              <h4 className="text-lg font-display font-bold">Bác Nguyễn Văn Ba</h4>
-              <p className="text-xs text-[#5EEAD4] font-mono mt-1">Đang kết nối Zalo Call...</p>
-            </div>
-
-            <p className="text-xs text-slate-300 leading-relaxed">
-              Thiết bị trên giá đỡ của Bác đang đổ chuông kết nối loa ngoài.
-            </p>
-
-            <button
-              onClick={() => setCallingElder(false)}
-              className="w-12 h-12 mx-auto rounded-full bg-red-600 hover:bg-red-500 text-white flex items-center justify-center shadow-md transition-colors cursor-pointer"
-              aria-label="Kết thúc cuộc gọi"
-            >
-              <X className="w-5 h-5" />
-            </button>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

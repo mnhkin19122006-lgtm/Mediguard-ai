@@ -6,7 +6,6 @@ import {
   Smartphone,
   Plus,
   CheckCircle2,
-  KeyRound,
   Mail,
   Phone,
   Sliders,
@@ -23,10 +22,11 @@ import {
   Radio
 } from 'lucide-react';
 import {
-  fetchUsers,
+  fetchCaregivers,
   fetchElders,
   fetchZaloConfig,
-  registerUser,
+  createLinkedCaregiver,
+  updateMyProfile,
   speakText,
   fetchLLMConfig,
   saveLLMConfig,
@@ -37,12 +37,15 @@ import ZaloMiniAppView from './ZaloMiniAppView';
 
 export default function SettingsView({
   currentUser,
+  onProfileUpdated,
   elderId = null,
   isDarkMode,
   onToggleTheme,
   fontScale,
   onChangeFontScale
 }) {
+  const canViewLLM = ['CAREGIVER', 'ADMIN'].includes(currentUser?.role);
+  const canManageLLM = currentUser?.role === 'ADMIN';
   const [activeSubTab, setActiveSubTab] = useState('general'); // 'general' | 'zalo_miniapp'
   const [users, setUsers] = useState([]);
   const [elders, setElders] = useState([]);
@@ -51,14 +54,11 @@ export default function SettingsView({
   const [savingMsg, setSavingMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
-  // Account & PIN state
+  // Account state
   const [accountForm, setAccountForm] = useState({
-    full_name: currentUser?.full_name || 'Nguyễn Văn Nam',
-    username: currentUser?.username || 'anh_nam',
-    phone: currentUser?.phone || '0987 654 321',
-    email: 'nam.nguyen@mediguard.vn',
-    relationship: 'Con trai cả (Người giám hộ chính)',
-    caregiverPin: localStorage.getItem('mediguard_pin') || '1234'
+    full_name: currentUser?.full_name || '',
+    username: currentUser?.username || '',
+    phone: currentUser?.phone_number || ''
   });
 
   // Add new caregiver modal
@@ -99,8 +99,8 @@ export default function SettingsView({
   );
   const [testingVoice, setTestingVoice] = useState(false);
   const [llmConfig, setLlmConfig] = useState(null);
-  const [geminiApiKeyInput, setGeminiApiKeyInput] = useState('');
-  const [openaiApiKeyInput, setOpenaiApiKeyInput] = useState('');
+  const [groqApiKeyInput, setGroqApiKeyInput] = useState('');
+  const [groqModelInput, setGroqModelInput] = useState('');
   const [savingLLM, setSavingLLM] = useState(false);
   const [llmFeedbackMsg, setLlmFeedbackMsg] = useState('');
   const [testingAIQuestion, setTestingAIQuestion] = useState(false);
@@ -115,7 +115,14 @@ export default function SettingsView({
       const targetElderId = elderId || (currentUser?.role === 'ELDER' ? (currentUser.user_id || currentUser.id) : null);
       const data = await fastAIReply(targetElderId, question, selectedVoice, voiceRate);
       if (data && data.reply) {
-        setAiTestResponse(data.reply);
+        const providerNotice = data.intent === 'COMPANION_CHAT'
+          ? data.llm_error_type === 'quota_exhausted'
+            ? 'LLM đã hết tín dụng API. Hãy nạp hạn mức hoặc thay khóa API.\n'
+            : data.llm_error_type === 'auth_error'
+              ? 'Khóa API LLM không hợp lệ. Hãy thay khóa API.\n'
+              : 'LLM chưa kết nối; đây là phản hồi dự phòng.\n'
+          : '';
+        setAiTestResponse(providerNotice + data.reply);
         await playVoiceSpeech(data.audio_url, data.reply, selectedVoice, voiceRate);
       } else {
         setAiTestResponse('Không nhận được câu trả lời từ trợ lý.');
@@ -131,15 +138,17 @@ export default function SettingsView({
     setLoading(true);
     try {
       const [usersData, eldersData, zaloData, llmData] = await Promise.all([
-        fetchUsers().catch(() => []),
+        elderId ? fetchCaregivers(elderId).catch(() => []) : Promise.resolve([]),
         fetchElders().catch(() => []),
         fetchZaloConfig().catch(() => null),
-        fetchLLMConfig().catch(() => null)
+        canViewLLM
+          ? fetchLLMConfig().catch(() => null)
+          : Promise.resolve(null)
       ]);
       setUsers(usersData || []);
       setElders(eldersData || []);
       setZaloConfig(zaloData);
-      if (llmData) setLlmConfig(llmData);
+      setLlmConfig(llmData);
     } finally {
       setLoading(false);
     }
@@ -147,7 +156,7 @@ export default function SettingsView({
 
   useEffect(() => {
     loadSettingsData();
-  }, []);
+  }, [currentUser?.role, elderId]);
 
   useEffect(() => {
     if (currentUser) {
@@ -155,7 +164,7 @@ export default function SettingsView({
         ...prev,
         full_name: currentUser.full_name || prev.full_name,
         username: currentUser.username || prev.username,
-        phone: currentUser.phone || prev.phone
+        phone: currentUser.phone_number || ''
       }));
     }
   }, [currentUser]);
@@ -163,25 +172,44 @@ export default function SettingsView({
   const handleSaveSettings = (e) => {
     if (e) e.preventDefault();
     localStorage.setItem('mediguard_notif_prefs', JSON.stringify(notifPrefs));
-    localStorage.setItem('mediguard_pin', accountForm.caregiverPin);
     localStorage.setItem('mediguard_voice', selectedVoice);
     localStorage.setItem('mediguard_rate', voiceRate);
-    setSavingMsg('Đã lưu tùy chọn tài khoản, người chăm sóc và thông báo thành công.');
+    setSavingMsg('Đã lưu tùy chọn thông báo và giọng nói trên thiết bị này.');
     setTimeout(() => setSavingMsg(''), 4000);
+  };
+
+  const handleSaveAccount = async (e) => {
+    e.preventDefault();
+    setErrorMsg('');
+    try {
+      const profile = await updateMyProfile({ full_name: accountForm.full_name, phone_number: accountForm.phone || null });
+      onProfileUpdated?.(profile);
+      setSavingMsg('Đã cập nhật thông tin tài khoản.');
+      setTimeout(() => setSavingMsg(''), 4000);
+    } catch (err) {
+      setErrorMsg(err.message || 'Không thể cập nhật tài khoản.');
+    }
   };
 
   const handleCreateCaregiver = async (e) => {
     e.preventDefault();
     setErrorMsg('');
-    if (!newCaregiver.username.trim() || !newCaregiver.full_name.trim()) return;
+    if (!elderId) {
+      setErrorMsg('Vui lòng chọn hồ sơ người thân trước khi thêm người chăm sóc.');
+      return;
+    }
+    if (!newCaregiver.username.trim() || !newCaregiver.full_name.trim() || newCaregiver.password.length < 8) {
+      setErrorMsg('Vui lòng nhập họ tên, tên đăng nhập và mật khẩu ít nhất 8 ký tự.');
+      return;
+    }
     setCreatingCaregiver(true);
     try {
-      await registerUser({
+      await createLinkedCaregiver({
+        elder_id: elderId,
         username: newCaregiver.username.trim(),
-        password: newCaregiver.password || '123456',
+        password: newCaregiver.password,
         full_name: newCaregiver.full_name.trim(),
-        role: 'caregiver',
-        phone: newCaregiver.phone.trim() || '0912 345 678'
+        phone_number: newCaregiver.phone.trim() || null
       });
       await loadSettingsData();
       setShowAddCaregiver(false);
@@ -225,14 +253,14 @@ export default function SettingsView({
     setLlmFeedbackMsg('');
     try {
       await saveLLMConfig({
-        gemini_api_key: geminiApiKeyInput.trim() || undefined,
-        openai_api_key: openaiApiKeyInput.trim() || undefined
+        groq_api_key: groqApiKeyInput.trim() || undefined,
+        groq_model: groqModelInput.trim() || undefined
       });
       const updated = await fetchLLMConfig();
       setLlmConfig(updated);
-      setGeminiApiKeyInput('');
-      setOpenaiApiKeyInput('');
-      setLlmFeedbackMsg('Đã lưu cấu hình LLM thành công! Trợ lý AI đã sẵn sàng trả lời thông minh mọi câu hỏi của Bác.');
+      setGroqApiKeyInput('');
+      setGroqModelInput('');
+      setLlmFeedbackMsg('Đã lưu khóa API. Hãy bấm thử câu hỏi bên dưới để xác nhận hạn mức và kết nối LLM.');
       setTimeout(() => setLlmFeedbackMsg(''), 5000);
     } catch (err) {
       setLlmFeedbackMsg('Không thể lưu cấu hình LLM: ' + (err.message || 'Lỗi kết nối'));
@@ -241,7 +269,7 @@ export default function SettingsView({
     }
   };
 
-  const caregiversList = users.filter((u) => u.role === 'caregiver');
+  const caregiversList = users.filter((u) => u.role === 'CAREGIVER');
 
   return (
     <div className="space-y-6">
@@ -301,7 +329,7 @@ export default function SettingsView({
       )}
 
       {activeSubTab === 'zalo_miniapp' ? (
-        <ZaloMiniAppView />
+        <ZaloMiniAppView elderId={elderId} currentUser={currentUser} />
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* CỘT TRÁI (5 CỘT): THÔNG TIN TÀI KHOẢN & MẠNG LƯỚI NGƯỜI CHĂM SÓC */}
@@ -327,7 +355,7 @@ export default function SettingsView({
                 </span>
               </div>
 
-              <form onSubmit={handleSaveSettings} className="p-6 space-y-4">
+              <form onSubmit={handleSaveAccount} className="p-6 space-y-4">
                 <div>
                   <label className="ui-label">Họ và tên người chăm sóc</label>
                   <div className="relative">
@@ -355,31 +383,15 @@ export default function SettingsView({
                     </div>
                   </div>
                   <div>
-                    <label className="ui-label">Mã PIN mở khóa Bác sĩ/Con</label>
-                    <div className="relative">
-                      <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="password"
-                        maxLength={6}
-                        value={accountForm.caregiverPin}
-                        onChange={(e) => setAccountForm({ ...accountForm, caregiverPin: e.target.value })}
-                        className="ui-input pl-10 font-mono"
-                      />
-                    </div>
+                    <span className="ui-label">Mã PIN mở khóa Bác sĩ/Con</span>
+                    <p className="text-sm text-slate-500 dark:text-slate-400">
+                      PIN được cấu hình trên máy chủ qua CAREGIVER_PIN. Liên hệ quản trị viên để đổi mã.
+                    </p>
                   </div>
                 </div>
 
                 <div>
-                  <label className="ui-label">Email nhận báo cáo tuân thủ hàng tuần</label>
-                  <div className="relative">
-                    <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="email"
-                      value={accountForm.email}
-                      onChange={(e) => setAccountForm({ ...accountForm, email: e.target.value })}
-                      className="ui-input pl-10"
-                    />
-                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">Báo cáo định kỳ qua email chưa được hỗ trợ.</p>
                 </div>
 
                 <button
@@ -449,9 +461,12 @@ export default function SettingsView({
                     />
                     <input
                       type="password"
-                      placeholder="Mật khẩu (mặc định 123456)"
+                      placeholder="Mật khẩu ít nhất 8 ký tự"
                       value={newCaregiver.password}
                       onChange={(e) => setNewCaregiver({ ...newCaregiver, password: e.target.value })}
+                      minLength={8}
+                      required
+                      autoComplete="new-password"
                       className="ui-input py-2 text-xs"
                     />
                   </div>
@@ -477,7 +492,7 @@ export default function SettingsView({
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
                 {(caregiversList.length > 0
                   ? caregiversList
-                  : [{ id: 1, full_name: accountForm.full_name, username: accountForm.username, phone: accountForm.phone }]
+                  : [currentUser]
                 ).map((cg, idx) => (
                   <div key={cg.id || idx} className="py-3 flex items-center justify-between gap-3">
                     <div className="flex items-center gap-3 min-w-0">
@@ -489,7 +504,7 @@ export default function SettingsView({
                           {cg.full_name}
                         </div>
                         <div className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                          @{cg.username} {cg.phone ? `• ${cg.phone}` : ''}
+                          @{cg.username} {cg.phone_number ? `• ${cg.phone_number}` : ''}
                         </div>
                       </div>
                     </div>
@@ -770,7 +785,7 @@ export default function SettingsView({
 
                 <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300">
                   <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                  <span>Đã kích hoạt sẵn 100%</span>
+                  <span>{llmConfig?.is_activated ? 'Đã lưu khóa API' : 'Cần cấu hình khóa API'}</span>
                 </div>
               </div>
 
@@ -783,14 +798,14 @@ export default function SettingsView({
                   <div className="space-y-0.5">
                     <div className="flex items-center gap-2">
                       <span className="text-xs sm:text-sm font-bold text-emerald-950 dark:text-emerald-100">
-                        {llmConfig?.license_name || 'Bản quyền MediGuard AI Pro (Kích hoạt sẵn theo thiết bị)'}
+                        {llmConfig?.license_name || 'Cấu hình trợ lý AI'}
                       </span>
                       <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-200 dark:bg-emerald-800/80 text-emerald-800 dark:text-emerald-200">
-                        SẴN SÀNG
+                        {llmConfig?.is_activated ? 'ĐÃ CẤU HÌNH KHÓA' : 'CẦN KHÓA API'}
                       </span>
                     </div>
                     <p className="text-xs text-emerald-800/80 dark:text-emerald-300/80">
-                      Người dùng và Bác mở máy lên là có thể trò chuyện tự nhiên ngay, hoàn toàn không cần thao tác kỹ thuật hay đăng ký mã khóa phức tạp.
+                      Khóa API đã lưu chưa xác nhận được quyền truy cập hoặc hạn mức. Bấm thử câu hỏi bên dưới để kiểm tra phản hồi LLM thực tế.
                     </p>
                   </div>
                 </div>
@@ -842,7 +857,7 @@ export default function SettingsView({
               </div>
 
               {/* Tùy chọn Nâng cao dành cho Kỹ thuật viên / Bệnh viện (Accordion) */}
-              <div className="pt-2">
+              {canManageLLM && <div className="pt-2">
                 <button
                   type="button"
                   onClick={() => setShowAdvancedKeys(!showAdvancedKeys)}
@@ -863,33 +878,33 @@ export default function SettingsView({
 
                     <div>
                       <div className="flex items-center justify-between mb-1">
-                        <label className="ui-label mb-0">Khóa riêng Google Gemini API (Tùy chọn)</label>
+                        <label className="ui-label mb-0">Groq API Key</label>
                         <a
-                          href="https://aistudio.google.com/app/apikey"
+                          href="https://console.groq.com/keys"
                           target="_blank"
                           rel="noreferrer"
                           className="text-[11px] text-[#0D9488] hover:underline inline-flex items-center gap-1"
                         >
-                          <span>Lấy key tại Google AI Studio</span>
+                          <span>Lấy key tại Groq Console</span>
                           <ExternalLink className="w-3 h-3" />
                         </a>
                       </div>
                       <input
                         type="password"
-                        placeholder={llmConfig?.has_gemini ? `Đã cấu hình riêng (${llmConfig.gemini_masked}) - Để trống nếu giữ nguyên` : "Mặc định sử dụng Cổng MediGuard AI đã kích hoạt"}
-                        value={geminiApiKeyInput}
-                        onChange={(e) => setGeminiApiKeyInput(e.target.value)}
+                        placeholder={llmConfig?.has_groq ? `Đã cấu hình (${llmConfig.groq_masked}) - để trống nếu giữ nguyên` : "Nhập Groq API Key"}
+                        value={groqApiKeyInput}
+                        onChange={(e) => setGroqApiKeyInput(e.target.value)}
                         className="ui-input text-xs font-mono"
                       />
                     </div>
 
                     <div>
-                      <label className="ui-label">Khóa riêng OpenAI / Groq API (Tùy chọn)</label>
+                      <label className="ui-label">Groq model</label>
                       <input
-                        type="password"
-                        placeholder={llmConfig?.has_openai ? `Đã cấu hình riêng (${llmConfig.openai_masked})` : "sk-... hoặc gsk_... (Để trống nếu dùng mặc định)"}
-                        value={openaiApiKeyInput}
-                        onChange={(e) => setOpenaiApiKeyInput(e.target.value)}
+                        type="text"
+                        placeholder={llmConfig?.groq_model || 'openai/gpt-oss-20b'}
+                        value={groqModelInput}
+                        onChange={(e) => setGroqModelInput(e.target.value)}
                         className="ui-input text-xs font-mono"
                       />
                     </div>
@@ -906,7 +921,7 @@ export default function SettingsView({
                     </div>
                   </form>
                 )}
-              </div>
+              </div>}
             </div>
           </div>
         </div>

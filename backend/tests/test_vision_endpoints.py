@@ -1,10 +1,11 @@
 import io
+from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi.testclient import TestClient
 from main import app
 from app.database import SessionLocal
 from app.models import Medication, Schedule, User, InteractionLog
-from app.core.security import get_password_hash
+from app.core.security import get_password_hash, create_access_token
 
 client = TestClient(app)
 
@@ -67,6 +68,7 @@ def setup_db():
         db.commit()
         db.refresh(sch)
 
+    client.headers["Authorization"] = "Bearer " + create_access_token({"user_id": elder.id})
     yield {"elder": elder, "caregiver": caregiver, "med": med, "sch": sch}
     db.close()
 
@@ -135,3 +137,22 @@ def test_verify_compartment_success(setup_db):
     assert "status" in data
     assert "confidence_score" in data
     assert data["schedule_id"] == sch.id
+
+
+def test_compartment_without_speech_does_not_invent_patient_quote(setup_db):
+    import cv2
+    import numpy as np
+
+    sch = setup_db["sch"]
+    img = np.full((120, 120, 3), 180, dtype=np.uint8)
+    _, buf = cv2.imencode(".jpg", img)
+    with patch("app.api.vision.zalo_service.send_pill_report", new_callable=AsyncMock,
+               return_value={"status": "NOT_SENT"}) as send:
+        response = client.post(
+            "/api/vision/verify-compartment",
+            data={"schedule_id": sch.id, "elder_id": setup_db["elder"].id,
+                  "elder_speech": "", "send_to_zalo": "true"},
+            files={"file": ("compartment.jpg", io.BytesIO(buf.tobytes()), "image/jpeg")},
+        )
+    assert response.status_code == 200
+    assert send.await_args.kwargs["elder_speech"] == ""

@@ -4,6 +4,7 @@ from unittest.mock import patch, MagicMock
 from fastapi.testclient import TestClient
 
 from main import app
+from tests.auth_helpers import ELDER_HEADERS
 from app.core.llm_service import (
     get_smart_llm_reply,
     get_smart_contextual_fallback,
@@ -11,7 +12,7 @@ from app.core.llm_service import (
 )
 from app.api.drugs import DRUG_DATABASE
 
-client = TestClient(app)
+client = TestClient(app, headers=ELDER_HEADERS)
 
 
 # ==============================================================================
@@ -73,7 +74,7 @@ def test_2_llm_offline_does_not_crash_chatbot():
         raise asyncio.TimeoutError()
 
     with patch("asyncio.wait_for", side_effect=_mock_wait_for):
-        with patch("app.core.llm_service.get_gemini_key", return_value="AIzaSyValidFormatKey1234567890123456"):
+        with patch("app.core.llm_service.get_groq_key", return_value="gsk_valid-format-key-1234567890123456"):
             reply = asyncio.run(get_smart_llm_reply(
                 "Kể chuyện cho bác nghe",
                 elder_name="Bác Hùng",
@@ -84,8 +85,8 @@ def test_2_llm_offline_does_not_crash_chatbot():
             assert reply["error_type"] == "timeout"
 
     # 2.2 LLM ném ngoại lệ mạng bất ngờ
-    with patch("app.core.llm_service.query_gemini_llm", side_effect=ConnectionResetError("Connection reset by peer")):
-        with patch("app.core.llm_service.get_gemini_key", return_value="AIzaSyValidFormatKey1234567890123456"):
+    with patch("app.core.llm_service.query_groq_llm", side_effect=ConnectionResetError("Connection reset by peer")):
+        with patch("app.core.llm_service.get_groq_key", return_value="gsk_valid-format-key-1234567890123456"):
             with patch("app.core.llm_service.get_openai_key", return_value=""):
                 reply_conn = asyncio.run(get_smart_llm_reply(
                     "Trời hôm nay nóng không cháu",
@@ -97,7 +98,7 @@ def test_2_llm_offline_does_not_crash_chatbot():
                 assert len(reply_conn["text"]) >= 15
 
     # 2.3 Endpoint /api/ai/fast-reply khi LLM offline hoàn toàn
-    with patch("app.core.llm_service.get_gemini_key", return_value=""):
+    with patch("app.core.llm_service.get_groq_key", return_value=""):
         with patch("app.core.llm_service.get_openai_key", return_value=""):
             res = client.post("/api/ai/fast-reply", json={
                 "caller_id": 1,
@@ -110,7 +111,7 @@ def test_2_llm_offline_does_not_crash_chatbot():
             assert len(data["reply"]) >= 10
 
     # 2.4 Endpoint /api/voice/process khi LLM offline hoàn toàn
-    with patch("app.core.llm_service.get_gemini_key", return_value=""):
+    with patch("app.core.llm_service.get_groq_key", return_value=""):
         with patch("app.core.llm_service.get_openai_key", return_value=""):
             res_v = client.post("/api/voice/process", json={
                 "elder_id": 1,

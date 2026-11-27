@@ -5,6 +5,7 @@ from unittest.mock import patch, MagicMock
 from fastapi.testclient import TestClient
 
 from main import app
+from tests.auth_helpers import ELDER_HEADERS
 from app.database import SessionLocal
 from app.models.symptom_log import SymptomLog
 from app.models.interaction_log import InteractionLog
@@ -18,7 +19,7 @@ from app.core.llm_service import (
     query_gemini_llm
 )
 
-client = TestClient(app)
+client = TestClient(app, headers=ELDER_HEADERS)
 
 
 # ==============================================================================
@@ -391,7 +392,7 @@ def test_9_2_llm_timeout_fallback_to_contextual():
         raise asyncio.TimeoutError()
 
     with patch("asyncio.wait_for", side_effect=_mock_wait_for):
-        with patch("app.core.llm_service.get_gemini_key", return_value="AIzaSyValidFormatKey1234567890123456"):
+        with patch("app.core.llm_service.get_groq_key", return_value="gsk_valid-format-key-1234567890123456"):
             reply = asyncio.run(get_smart_llm_reply(
                 "Kể cho bác một chuyện vui",
                 elder_name="Bác Năm",

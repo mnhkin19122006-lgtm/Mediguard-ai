@@ -1,17 +1,57 @@
 from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from datetime import datetime
 
 from app.database import get_db
 from app.models.interaction_log import InteractionLog
 from app.models.schedule import Schedule
+from app.models.missed_dose_delivery import MissedDoseDelivery
+from app.models.occurrence import MedicationOccurrence
 from app.models.user import User, Role
 from app.schemas.log import InteractionLogResponse, CaregiverConfirmRequest
 from app.api.websocket import broadcast_sync
-from app.core.security import get_current_user, require_elder_access
+from app.core.security import get_current_user, require_elder_access, has_family_pin_scope, security_scheme
 
 router = APIRouter(prefix="/api/logs", tags=["Logs"])
+
+
+@router.get("/missed-dose-deliveries/review")
+def missed_dose_delivery_review(current_user: User = Depends(get_current_user),
+                                db: Session = Depends(get_db)):
+    if current_user.role != Role.ADMIN:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    rows = db.query(MissedDoseDelivery).filter(
+        MissedDoseDelivery.status.in_(("FAILED", "UNKNOWN")),
+        MissedDoseDelivery.attempts >= MissedDoseDelivery.max_attempts,
+    ).order_by(MissedDoseDelivery.updated_at.desc()).limit(200).all()
+    return [{"id": row.id, "occurrence_id": row.occurrence_id,
+             "patient_id": row.patient_id, "channel": row.channel,
+             "status": row.status, "attempts": row.attempts,
+             "failure_code": row.failure_code, "updated_at": row.updated_at} for row in rows]
+
+
+@router.post("/missed-dose-deliveries/{delivery_id}/ack")
+def acknowledge_missed_dose_alert(delivery_id: int,
+                                  current_user: User = Depends(get_current_user),
+                                  db: Session = Depends(get_db)):
+    if current_user.role not in (Role.CAREGIVER, Role.ADMIN):
+        raise HTTPException(status_code=403, detail="Caregiver access required")
+    row = db.query(MissedDoseDelivery).filter_by(id=delivery_id).with_for_update().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Delivery not found")
+    require_elder_access(row.patient_id, current_user)
+    if row.status != "CAREGIVER_ACKNOWLEDGED":
+        row.status = "CAREGIVER_ACKNOWLEDGED"
+        row.acknowledged_at = datetime.utcnow()
+        row.next_attempt_at = None
+        occurrence = db.get(MedicationOccurrence, row.occurrence_id)
+        db.add(InteractionLog(schedule_id=occurrence.schedule_id, elder_id=row.patient_id,
+                              event_type="caregiver_confirmed", confirmed_by=current_user.id,
+                              response_content=str(delivery_id), timestamp=row.acknowledged_at))
+        db.commit()
+    return {"id": row.id, "status": row.status}
 
 @router.get("/", response_model=List[InteractionLogResponse])
 def get_interaction_logs(
@@ -58,6 +98,7 @@ def get_interaction_logs(
 def caregiver_confirm(
     target_id: int,
     req: CaregiverConfirmRequest,
+    auth: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -66,11 +107,9 @@ def caregiver_confirm(
     Ghi nhận sự kiện 'caregiver_confirmed' độc lập vào cơ sở dữ liệu.
     Chống giả mạo caregiver_id và chống IDOR chéo người cao tuổi.
     """
-    if current_user.role not in [Role.CAREGIVER, Role.ADMIN]:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Chỉ người chăm sóc hoặc quản trị viên mới có quyền xác nhận nhật ký an toàn"
-        )
+    if current_user.role not in (Role.CAREGIVER, Role.ADMIN) and not has_family_pin_scope(auth, current_user):
+        raise HTTPException(status_code=403, detail="Cần quyền người chăm sóc để xác nhận an toàn")
+
 
     sch = db.query(Schedule).filter(Schedule.id == target_id).first()
     if sch:
@@ -88,11 +127,15 @@ def caregiver_confirm(
 
     # Đảm bảo confirmed_by luôn là ID người dùng thực tế đang gửi request
     confirmed_by_id = current_user.id
+
+    # Chỉ cảnh báo nếu caregiver_id được gửi lên và nó khác với người đang đăng nhập (trừ ADMIN)
+    # Không ném 403 nếu req.caregiver_id bị trống, vì ta sẽ dùng confirmed_by_id từ token
     if req.caregiver_id and req.caregiver_id != current_user.id and current_user.role != Role.ADMIN:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Người chăm sóc chỉ được xác nhận bằng định danh của chính mình"
+            detail=f"Định danh người chăm sóc ({req.caregiver_id}) không khớp với phiên đăng nhập hiện tại"
         )
+
 
     log_entry = InteractionLog(
         schedule_id=schedule_id,

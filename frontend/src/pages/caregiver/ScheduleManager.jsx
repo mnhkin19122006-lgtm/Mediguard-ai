@@ -9,15 +9,22 @@ import {
   Check,
   Pill,
   RefreshCw,
-  Filter
+  Filter,
+  Pencil,
+  Trash2,
+  X
 } from 'lucide-react';
 import {
   fetchSchedules,
   fetchLogs,
+  fetchReadiness,
   createSchedule,
+  updateSchedule,
+  deleteSchedule,
   triggerReminder,
   caregiverConfirm,
-  connectRealtimeUpdates
+  connectRealtimeUpdates,
+  verifyElderTimezone
 } from '../../services/api';
 import StatusBadge from '../../components/StatusBadge';
 import MedicationList from './MedicationList';
@@ -29,7 +36,7 @@ const TIME_PRESETS = [
   { period: 'Tối', time: '20:00', label: 'Tối • 20:00' }
 ];
 
-export default function ScheduleManager({ elderId = null, currentUser = null }) {
+export default function ScheduleManager({ elderId = null, elderProfile = null, currentUser = null, onSwitchToCaregiverLogin = null, onEldersUpdated = null }) {
   const [schedules, setSchedules] = useState([]);
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -46,6 +53,22 @@ export default function ScheduleManager({ elderId = null, currentUser = null }) 
   const [formError, setFormError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [actionLoadingId, setActionLoadingId] = useState(null);
+  const [remindersReady, setRemindersReady] = useState(null);
+  const [timezoneInput, setTimezoneInput] = useState('');
+  const [isSavingTimezone, setIsSavingTimezone] = useState(false);
+
+  // Modal sửa lịch nhắc
+  const [scheduleToEdit, setScheduleToEdit] = useState(null);
+  const [editTimePeriod, setEditTimePeriod] = useState('Sáng');
+  const [editTargetTime, setEditTargetTime] = useState('07:30');
+  const [editNotes, setEditNotes] = useState('');
+  const [editCompartment, setEditCompartment] = useState(1);
+  const [isUpdating, setIsUpdating] = useState(false);
+  const [editError, setEditError] = useState('');
+
+  // Modal xác nhận xóa lịch nhắc
+  const [scheduleToDelete, setScheduleToDelete] = useState(null);
+  const [isDeleting, setIsDeleting] = useState(false);
 
   const activeElderId = elderId || (currentUser?.role === 'ELDER' ? (currentUser.user_id || currentUser.id) : null);
 
@@ -58,12 +81,14 @@ export default function ScheduleManager({ elderId = null, currentUser = null }) 
     setLoading(true);
     setError(null);
     try {
-      const [schData, logData] = await Promise.all([
+      const [schData, logData, readiness] = await Promise.all([
         fetchSchedules(activeElderId),
-        fetchLogs(activeElderId).catch(() => [])
+        fetchLogs(activeElderId).catch(() => []),
+        fetchReadiness().catch(() => ({ ready: false }))
       ]);
       setSchedules(Array.isArray(schData) ? schData : []);
       setLogs(Array.isArray(logData) ? logData : []);
+      setRemindersReady(readiness.ready);
     } catch (err) {
       console.error(err);
       setError('Không thể tải danh sách lịch nhắc thuốc. Vui lòng thử lại.');
@@ -83,6 +108,18 @@ export default function ScheduleManager({ elderId = null, currentUser = null }) 
   const handleCreate = async (e) => {
     e.preventDefault();
     setFormError('');
+    if (currentUser?.role !== 'CAREGIVER' && currentUser?.role !== 'ADMIN') {
+      setFormError('Cần đăng nhập tài khoản người chăm sóc để xác minh và tạo lịch thuốc.');
+      return;
+    }
+    if (!activeElderId) {
+      setFormError('Vui lòng chọn hồ sơ người cao tuổi trước khi thêm lịch.');
+      return;
+    }
+    if (!elderProfile?.timezone) {
+      setFormError('Cần xác minh múi giờ của người cao tuổi trước khi thêm lịch.');
+      return;
+    }
     if (!isPrescriptionVerified) {
       setFormError('Người chăm sóc vui lòng đánh dấu xác nhận đã đối chiếu đơn thuốc để đảm bảo an toàn cho Bác.');
       return;
@@ -98,7 +135,10 @@ export default function ScheduleManager({ elderId = null, currentUser = null }) 
         notes: notes || 'Đã đối chiếu theo đơn thuốc chỉ định của bác sĩ'
       });
 
-      showToast(`Đã thêm và kích hoạt lịch nhắc cữ ${timePeriod} (${targetTime}).`);
+      showToast(remindersReady === true
+        ? `Đã thêm và kích hoạt lịch nhắc cữ ${timePeriod} (${targetTime}).`
+        : `Đã lưu lịch cữ ${timePeriod} (${targetTime}), nhưng máy chủ chưa sẵn sàng phát nhắc.`,
+        remindersReady === true ? 'success' : 'error');
       setNotes('');
       setIsPrescriptionVerified(false);
       setActiveView('tracking');
@@ -107,6 +147,26 @@ export default function ScheduleManager({ elderId = null, currentUser = null }) 
       setFormError(err.message || 'Không thể tạo lịch thuốc. Vui lòng thử lại.');
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handleVerifyTimezone = async (e) => {
+    e.preventDefault();
+    setFormError('');
+    if (!timezoneInput.trim()) {
+      setFormError('Vui lòng nhập múi giờ IANA đã xác minh.');
+      return;
+    }
+    setIsSavingTimezone(true);
+    try {
+      await verifyElderTimezone(activeElderId, timezoneInput.trim());
+      await onEldersUpdated?.();
+      setTimezoneInput('');
+      showToast('Đã xác minh múi giờ. Bây giờ có thể tạo lịch nhắc thuốc.');
+    } catch (err) {
+      setFormError(err.message || 'Không thể xác minh múi giờ.');
+    } finally {
+      setIsSavingTimezone(false);
     }
   };
 
@@ -137,6 +197,56 @@ export default function ScheduleManager({ elderId = null, currentUser = null }) 
       showToast('Không thể gửi tín hiệu nhắc từ xa lúc này.', 'error');
     } finally {
       setActionLoadingId(null);
+    }
+  };
+
+  const handleOpenEditModal = (sch) => {
+    setScheduleToEdit(sch);
+    setEditTimePeriod(sch.time_period || 'Sáng');
+    setEditTargetTime(sch.target_time || '07:30');
+    setEditNotes(sch.notes || '');
+    setEditCompartment(sch.compartment_number || 1);
+    setEditError('');
+  };
+
+  const handleUpdateSchedule = async (e) => {
+    e.preventDefault();
+    if (!scheduleToEdit) return;
+    setEditError('');
+    if (!editTargetTime) {
+      setEditError('Vui lòng chọn khung giờ nhắc.');
+      return;
+    }
+    setIsUpdating(true);
+    try {
+      await updateSchedule(scheduleToEdit.id, {
+        time_period: editTimePeriod,
+        target_time: editTargetTime,
+        notes: editNotes,
+        compartment_number: Number(editCompartment) || 1
+      });
+      showToast(`Đã cập nhật lịch nhắc cữ ${editTimePeriod} (${editTargetTime}).`);
+      setScheduleToEdit(null);
+      await loadData();
+    } catch (err) {
+      setEditError(err.message || 'Không thể cập nhật lịch nhắc. Vui lòng thử lại.');
+    } finally {
+      setIsUpdating(false);
+    }
+  };
+
+  const handleConfirmDeleteSchedule = async () => {
+    if (!scheduleToDelete) return;
+    setIsDeleting(true);
+    try {
+      await deleteSchedule(scheduleToDelete.id);
+      showToast(`Đã xóa lịch nhắc cữ ${scheduleToDelete.time_period} (${scheduleToDelete.target_time}).`);
+      setScheduleToDelete(null);
+      await loadData();
+    } catch (err) {
+      showToast(`Lỗi khi xóa lịch: ${err.message || 'Vui lòng thử lại'}`, 'error');
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -178,6 +288,11 @@ export default function ScheduleManager({ elderId = null, currentUser = null }) 
 
   return (
     <div className="space-y-6">
+      {remindersReady === false && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
+          Máy chủ chưa sẵn sàng phát nhắc thuốc. Lịch vẫn có thể được lưu sau khi xác minh, nhưng cần xử lý các hồ sơ thiếu múi giờ và khởi động lại backend trước khi nhắc tự động hoạt động.
+        </div>
+      )}
       {feedbackToast && (
         <div
           className={`p-4 rounded-xl border flex items-center justify-between gap-3 shadow-xs transition-all ${
@@ -457,11 +572,11 @@ export default function ScheduleManager({ elderId = null, currentUser = null }) 
                           </td>
 
                           <td className="ui-table-td text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-2">
+                            <div className="inline-flex items-center gap-1.5">
                               <button
                                 onClick={() => handleRemindNow(sch.id, sch.time_period)}
                                 disabled={actionLoadingId === `remind-${sch.id}`}
-                                className="ui-btn-secondary text-xs py-1.5 px-3"
+                                className="ui-btn-secondary text-xs py-1.5 px-2.5"
                                 title="Phát loa nhắc từ xa"
                               >
                                 <Volume2 className="w-3.5 h-3.5 text-[#0D9488]" />
@@ -482,6 +597,24 @@ export default function ScheduleManager({ elderId = null, currentUser = null }) 
                                   ✓ Hoàn tất
                                 </span>
                               )}
+
+                              {/* Nút Sửa */}
+                              <button
+                                onClick={() => handleOpenEditModal(sch)}
+                                className="p-1.5 rounded-lg text-slate-500 hover:text-[#0D9488] hover:bg-teal-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                                title="Chỉnh sửa lịch nhắc"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+
+                              {/* Nút Xóa */}
+                              <button
+                                onClick={() => setScheduleToDelete(sch)}
+                                className="p-1.5 rounded-lg text-slate-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
+                                title="Xóa lịch nhắc này"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
                             </div>
                           </td>
                         </tr>
@@ -556,23 +689,46 @@ export default function ScheduleManager({ elderId = null, currentUser = null }) 
                         />
                       </div>
 
-                      <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                        <button
-                          onClick={() => handleRemindNow(sch.id, sch.time_period)}
-                          className="ui-btn-secondary text-xs py-1.5 px-3"
-                        >
-                          <Volume2 className="w-3.5 h-3.5 text-[#0D9488]" />
-                          <span>Nhắc từ xa</span>
-                        </button>
-                        {!sch.status?.caregiver_confirmed && (
+                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                        <div className="flex items-center gap-1">
                           <button
-                            onClick={() => handleConfirmSchedule(sch.id, sch.time_period)}
-                            className="ui-btn-primary text-xs py-1.5 px-3.5"
+                            onClick={() => handleOpenEditModal(sch)}
+                            className="p-1.5 rounded-lg text-slate-600 hover:text-[#0D9488] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                            title="Sửa lịch nhắc"
                           >
-                            <Check className="w-3.5 h-3.5" />
-                            <span>Xác nhận</span>
+                            <Pencil className="w-4 h-4" />
                           </button>
-                        )}
+                          <button
+                            onClick={() => setScheduleToDelete(sch)}
+                            className="p-1.5 rounded-lg text-slate-600 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
+                            title="Xóa lịch nhắc"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            onClick={() => handleRemindNow(sch.id, sch.time_period)}
+                            className="ui-btn-secondary text-xs py-1.5 px-3"
+                          >
+                            <Volume2 className="w-3.5 h-3.5 text-[#0D9488]" />
+                            <span>Nhắc từ xa</span>
+                          </button>
+                          {!sch.status?.caregiver_confirmed ? (
+                            <button
+                              onClick={() => handleConfirmSchedule(sch.id, sch.time_period)}
+                              className="ui-btn-primary text-xs py-1.5 px-3.5"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Xác nhận</span>
+                            </button>
+                          ) : (
+                            <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                              ✓ Hoàn tất
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
                   );
@@ -602,6 +758,43 @@ export default function ScheduleManager({ elderId = null, currentUser = null }) 
             </div>
           </div>
 
+          {currentUser?.role !== 'CAREGIVER' && currentUser?.role !== 'ADMIN' ? (
+            <div className="space-y-4 rounded-xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-950">
+              <p>PIN gia đình cho phép theo dõi và xác nhận trong phạm vi được cấp. Tạo lịch thuốc cần tài khoản người chăm sóc để ghi nhận người xác minh đơn thuốc.</p>
+              <button type="button" onClick={onSwitchToCaregiverLogin} className="ui-btn-primary px-4 py-2">
+                Đăng nhập tài khoản người chăm sóc
+              </button>
+            </div>
+          ) : !activeElderId ? (
+            <p className="rounded-xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-950">
+              Vui lòng chọn hồ sơ người cao tuổi trong thanh điều hướng trước khi thêm lịch nhắc.
+            </p>
+          ) : !elderProfile?.timezone ? (
+            <form onSubmit={handleVerifyTimezone} className="space-y-4 rounded-xl border border-amber-200 bg-amber-50 p-5">
+              <p className="text-sm font-semibold text-amber-950">Cần xác minh múi giờ của người cao tuổi trước khi tạo lịch thuốc.</p>
+              <p className="text-xs text-amber-900">Nhập múi giờ thực tế đã xác minh với gia đình. Việc này không tự sửa các cữ thuốc lịch sử.</p>
+              <label htmlFor="elder-timezone" className="ui-label">Múi giờ IANA của người cao tuổi</label>
+              <input
+                id="elder-timezone"
+                list="elder-timezone-options"
+                value={timezoneInput}
+                onChange={(e) => setTimezoneInput(e.target.value)}
+                placeholder="Ví dụ: Asia/Ho_Chi_Minh"
+                className="ui-input"
+                required
+              />
+              <datalist id="elder-timezone-options">
+                <option value="Asia/Ho_Chi_Minh" />
+                <option value="Asia/Bangkok" />
+                <option value="UTC" />
+              </datalist>
+              {formError && <p className="text-sm text-red-700">{formError}</p>}
+              <button type="submit" disabled={isSavingTimezone} className="ui-btn-primary px-4 py-2">
+                {isSavingTimezone ? 'Đang lưu...' : 'Xác minh múi giờ'}
+              </button>
+            </form>
+          ) : (
+          <>
           {/* Chọn nhanh khung giờ */}
           <div className="mb-5">
             <span className="ui-label">Chọn nhanh khung giờ tiêu chuẩn</span>
@@ -717,11 +910,177 @@ export default function ScheduleManager({ elderId = null, currentUser = null }) 
               </button>
             </div>
           </form>
+          </>
+          )}
         </div>
       )}
 
       {/* VIEW 3: Quản lý danh mục thuốc */}
       {activeView === 'cabinet' && <MedicationList elderId={activeElderId} currentUser={currentUser} />}
+
+      {/* MODAL CHỈNH SỬA LỊCH NHẮC THUỐC */}
+      {scheduleToEdit && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs animate-in fade-in">
+          <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-lg w-full p-6 shadow-saas-xl border border-slate-200 dark:border-slate-800 space-y-5">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-teal-50 dark:bg-teal-950/50 text-[#0D9488] flex items-center justify-center">
+                  <Pencil className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-base font-display font-bold text-[#0B1F3A] dark:text-white">
+                    Chỉnh sửa lịch nhắc thuốc
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Cập nhật khung giờ hoặc vị trí khay thuốc của người thân
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setScheduleToEdit(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {editError && (
+              <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 border border-red-200 text-xs flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{editError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleUpdateSchedule} className="space-y-4">
+              {/* Buổi nhắc */}
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Buổi uống thuốc
+                </label>
+                <div className="grid grid-cols-4 gap-2">
+                  {['Sáng', 'Trưa', 'Chiều', 'Tối'].map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => setEditTimePeriod(p)}
+                      className={`py-2 px-3 rounded-xl text-xs font-semibold border transition-all cursor-pointer ${
+                        editTimePeriod === p
+                          ? 'bg-[#0D9488] text-white border-[#0D9488] shadow-xs'
+                          : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100'
+                      }`}
+                    >
+                      {p}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Khung giờ nhắc & Ngăn khay */}
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    Giờ nhắc (HH:mm)
+                  </label>
+                  <input
+                    type="time"
+                    value={editTargetTime}
+                    onChange={(e) => setEditTargetTime(e.target.value)}
+                    required
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-mono font-bold text-[#0B1F3A] dark:text-white outline-none focus:border-[#0D9488]"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    Vị trí ngăn thuốc
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="10"
+                    value={editCompartment}
+                    onChange={(e) => setEditCompartment(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-bold text-[#0B1F3A] dark:text-white outline-none focus:border-[#0D9488]"
+                  />
+                </div>
+              </div>
+
+              {/* Ghi chú dặn dò */}
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Ghi chú dặn dò cho Bác
+                </label>
+                <textarea
+                  rows={2}
+                  value={editNotes}
+                  onChange={(e) => setEditNotes(e.target.value)}
+                  placeholder="Ví dụ: Uống sau bữa ăn sáng 30 phút cùng cốc nước ấm..."
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-[#0B1F3A] dark:text-white outline-none focus:border-[#0D9488]"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setScheduleToEdit(null)}
+                  className="ui-btn-secondary text-xs py-2 px-4"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  disabled={isUpdating}
+                  className="ui-btn-primary text-xs py-2 px-5"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>{isUpdating ? 'Đang lưu...' : 'Lưu thay đổi'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL XÁC NHẬN XÓA LỊCH NHẮC THUỐC */}
+      {scheduleToDelete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs animate-in fade-in">
+          <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-md w-full p-6 shadow-saas-xl border border-slate-200 dark:border-slate-800 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-red-100 dark:bg-red-950/60 text-red-600 dark:text-red-400 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-base font-display font-bold text-[#0B1F3A] dark:text-white">
+                  Xóa lịch nhắc cữ {scheduleToDelete.time_period}?
+                </h3>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Lịch nhắc vào lúc <strong className="text-slate-700 dark:text-slate-300">{scheduleToDelete.target_time}</strong> sẽ bị vô hiệu hóa. Các phiên nhắc nhở tương lai sẽ được hủy tự động để đảm bảo an toàn.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setScheduleToDelete(null)}
+                disabled={isDeleting}
+                className="ui-btn-secondary text-xs py-2 px-4"
+              >
+                Hủy bỏ
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteSchedule}
+                disabled={isDeleting}
+                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-semibold text-xs shadow-xs transition-colors cursor-pointer flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{isDeleting ? 'Đang xóa...' : 'Xác nhận xóa'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -28,6 +28,13 @@ backend/storage/reference_images/*
 backend/storage/captured_images/*
 !backend/storage/captured_images/.gitkeep
 
+backend/storage/uploaded_checks/*
+!backend/storage/uploaded_checks/.gitkeep
+backend/storage/*.json
+backend/storage/*.tmp
+.tools/
+.review-artifacts/
+
 # 4. PYTHON & FASTAPI ARTIFACTS
 __pycache__/
 *.py[cod]

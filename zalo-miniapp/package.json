@@ -1,0 +1,23 @@
+{
+  "name": "mediguard-zalo-miniapp",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "start": "zmp start",
+    "build": "vite build",
+    "test": "node --test tests/*.test.js",
+    "deploy": "zmp deploy"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "zmp-sdk": "^2.53.3"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.1",
+    "vite": "^5.4.0",
+    "zmp-cli": "^4.0.5",
+    "zmp-vite-plugin": "^1.1.6"
+  }
+}

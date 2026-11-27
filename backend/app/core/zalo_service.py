@@ -1,7 +1,7 @@
 """
 MediGuard AI - Zalo OA (Official Account) & Zalo Mini App Service
-Giai đoạn MVP: Tích hợp thông báo Zalo OA, gửi báo cáo cữ thuốc kèm ảnh chụp ngăn thuốc thẳng qua tin nhắn Zalo của con cái.
-Hỗ trợ cả Zalo OpenAPI thực tế (khi có Token) và Mock Realtime Simulator cho trình diễn MVP.
+Gửi báo cáo văn bản qua Zalo OA và lưu trạng thái phản hồi của nhà cung cấp.
+Ảnh đối chiếu lưu trong MediGuard; không giả lập việc giao tin nhắn.
 """
 
 import os
@@ -21,10 +21,54 @@ logger = logging.getLogger(__name__)
 ZALO_MESSAGES_FILE = STORAGE_DIR / "zalo_messages.json"
 
 # Cấu hình Zalo OA từ môi trường
-ZALO_OA_ID = os.getenv("ZALO_OA_ID", "382910482910482")
-ZALO_APP_ID = os.getenv("ZALO_APP_ID", "482019284019284")
+ZALO_OA_ID = os.getenv("ZALO_OA_ID", "")
+ZALO_APP_ID = os.getenv("ZALO_APP_ID", "")
 ZALO_ACCESS_TOKEN = os.getenv("ZALO_ACCESS_TOKEN", "")
-DEFAULT_CAREGIVER_PHONE = os.getenv("DEFAULT_CAREGIVER_PHONE", "0987654321")
+DEFAULT_CAREGIVER_PHONE = os.getenv("DEFAULT_CAREGIVER_PHONE", "")
+
+
+class ZaloSendError(Exception):
+    def __init__(self, code, detail, http_status=502, delivery_status="FAILED"):
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+        self.http_status = http_status
+        self.delivery_status = delivery_status
+
+
+def recipient_ids():
+    """Server-managed mapping of elder IDs to their caregiver's Zalo user ID."""
+    try:
+        mapping = json.loads(os.getenv("ZALO_RECIPIENT_IDS", "{}"))
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(mapping, dict):
+        return {}
+    return {key: value.strip() for key, value in mapping.items()
+            if isinstance(value, str) and value.strip()}
+
+
+def integration_config():
+    recipients = recipient_ids()
+    missing = [
+        name for name, present in (
+            ("ZALO_OA_ID", bool(ZALO_OA_ID.strip())),
+            ("ZALO_APP_ID", bool(ZALO_APP_ID.strip())),
+            ("ZALO_ACCESS_TOKEN", bool(ZALO_ACCESS_TOKEN.strip())),
+            ("ZALO_RECIPIENT_IDS", bool(recipients)),
+        ) if not present
+    ]
+    configured = bool(ZALO_ACCESS_TOKEN.strip() and recipients)
+    return {
+        "zalo_oa_id": ZALO_OA_ID,
+        "zalo_app_id": ZALO_APP_ID,
+        "oa_name": "MediGuard AI - Chăm Sóc Cha Mẹ",
+        "oa_verified": None,
+        "status": "configured" if configured else "not_configured",
+        "missing": missing,
+        "description": "Đã có cấu hình gửi; chưa xác minh kết nối Zalo." if configured else "Chưa cấu hình token hoặc người nhận Zalo.",
+        "webhook_status": "not_implemented",
+    }
 
 
 def _utcnow_iso() -> str:
@@ -36,17 +80,27 @@ class ZaloService:
         self._messages: List[Dict[str, Any]] = []
         self._load_messages()
 
+    async def send_text_message(self, elder_id: int, text: str):
+        """Emergency text alerts are unsupported until a verified OA flow exists."""
+        raise ZaloSendError("UNSUPPORTED_ZALO_TEXT", "Emergency Zalo text delivery is not implemented.",
+                            501, "FAILED")
+
     def _load_messages(self):
         """Nạp danh sách tin nhắn Zalo đã lưu từ storage."""
         if ZALO_MESSAGES_FILE.exists():
             try:
                 with open(ZALO_MESSAGES_FILE, "r", encoding="utf-8") as f:
                     self._messages = json.load(f)
+                # Earlier versions marked every local record as delivered, without proof.
+                for message in self._messages:
+                    if message.get("status") == "DELIVERED" and not message.get("provider_message_id"):
+                        message["legacy_status"] = "DELIVERED"
+                        message["status"] = "UNVERIFIED"
             except Exception as e:
                 logger.warning(f"Không thể đọc zalo_messages.json: {e}")
                 self._messages = []
         else:
-            self._messages = self._create_sample_messages()
+            self._messages = []
             self._save_messages()
 
     def _save_messages(self):
@@ -57,69 +111,19 @@ class ZaloService:
         except Exception as e:
             logger.error(f"Lỗi ghi zalo_messages.json: {e}")
 
-    def _create_sample_messages(self) -> List[Dict[str, Any]]:
-        """Dữ liệu mẫu ban đầu để giao diện Zalo OA luôn có sẵn thông tin trực quan sinh động."""
-        now = datetime.now()
-        today_morning = now.strftime("%Y-%m-%d 07:32:15")
-        yesterday_evening = now.strftime("%Y-%m-%d 19:05:40")
-
-        return [
-            {
-                "id": "zalo_msg_sample_01",
-                "oa_name": "MediGuard AI - Chăm Sóc Cha Mẹ",
-                "oa_avatar": "https://img.icons8.com/color/96/zalo.png",
-                "recipient_phone": "0987654321",
-                "recipient_name": "Nguyễn Văn Nam (Con trai)",
-                "elder_name": "Bác Nguyễn Văn Ba (72 tuổi)",
-                "elder_id": 1,
-                "schedule_id": 1,
-                "time_period": "Sáng",
-                "target_time": "07:30",
-                "event_type": "PILL_REPORT",
-                "captured_image_url": "/storage/reference_images/ref_amlodipine.jpg",
-                "reference_image_url": "/storage/reference_images/ref_amlodipine.jpg",
-                "cv_status": "MATCHED",
-                "confidence_score": 0.94,
-                "elder_speech": "Dạ, Bác đã uống xong thuốc rồi con nhé!",
-                "medications": ["Amlodipine 5mg", "Ginkgo Biloba 120mg"],
-                "notes": "Điện thoại trên giá đỡ (Stand) tự động chụp & nhận diện giọng nói Bác.",
-                "status": "DELIVERED",
-                "caregiver_confirmed": True,
-                "confirmed_at": today_morning,
-                "timestamp": today_morning,
-            },
-            {
-                "id": "zalo_msg_sample_02",
-                "oa_name": "MediGuard AI - Chăm Sóc Cha Mẹ",
-                "oa_avatar": "https://img.icons8.com/color/96/zalo.png",
-                "recipient_phone": "0987654321",
-                "recipient_name": "Nguyễn Văn Nam (Con trai)",
-                "elder_name": "Bác Nguyễn Văn Ba (72 tuổi)",
-                "elder_id": 1,
-                "schedule_id": 2,
-                "time_period": "Tối",
-                "target_time": "19:00",
-                "event_type": "PILL_REPORT",
-                "captured_image_url": "/storage/reference_images/ref_redoxin.jpg",
-                "reference_image_url": "/storage/reference_images/ref_redoxin.jpg",
-                "cv_status": "MATCHED",
-                "confidence_score": 0.91,
-                "elder_speech": "Bác uống xong cữ tối rồi, chuẩn bị nghỉ ngơi.",
-                "medications": ["Omeprazole 20mg"],
-                "notes": "Hệ thống Zero-Touch ghi nhận đúng giờ.",
-                "status": "DELIVERED",
-                "caregiver_confirmed": True,
-                "confirmed_at": yesterday_evening,
-                "timestamp": yesterday_evening,
-            }
-        ]
-
-    def get_messages(self, elder_id: Optional[int] = None, limit: int = 50) -> List[Dict[str, Any]]:
+    def get_messages(self, elder_id: Optional[int] = None, limit: int = 50, allowed_elder_ids=None) -> List[Dict[str, Any]]:
         """Lấy danh sách tin nhắn Zalo OA, mới nhất lên đầu."""
+        # Load once at startup: replacing these objects during an awaited send
+        # detaches its result updates from the outbox that _save_messages writes.
         msgs = self._messages
-        if elder_id:
+        if allowed_elder_ids is not None:
+            msgs = [m for m in msgs if m.get("elder_id") in allowed_elder_ids]
+        if elder_id is not None:
             msgs = [m for m in msgs if m.get("elder_id") == elder_id]
         return sorted(msgs, key=lambda x: x.get("timestamp", ""), reverse=True)[:limit]
+
+    def get_message(self, message_id: str):
+        return next((m for m in self._messages if m.get("id") == message_id), None)
 
     async def send_pill_report(
         self,
@@ -131,36 +135,31 @@ class ZaloService:
         medications: List[str],
         captured_image_url: Optional[str] = None,
         reference_image_url: Optional[str] = None,
-        cv_status: str = "MATCHED",
-        confidence_score: float = 0.92,
+        cv_status: str = "UNVERIFIED",
+        confidence_score: float = 0.0,
         elder_speech: Optional[str] = None,
         notes: Optional[str] = None,
         recipient_phone: Optional[str] = None,
         recipient_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Tạo và gửi báo cáo cữ thuốc kèm ảnh chụp ngăn thuốc thẳng qua tin nhắn Zalo OA.
-        Tự động broadcast qua WebSocket tới Zalo Mini App và Chat UI.
+        Gửi báo cáo văn bản; lưu ảnh đối chiếu và kết quả gửi trong MediGuard.
         """
         import uuid
         msg_id = f"zalo_msg_{uuid.uuid4().hex[:10]}"
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        # Chuẩn hóa ảnh chụp (nếu chưa có thì dùng ảnh demo)
+        # Không thay ảnh còn thiếu bằng ảnh minh họa.
         cap_img = captured_image_url
-        if not cap_img:
-            cap_img = "/storage/reference_images/ref_amlodipine.jpg"
-
         ref_img = reference_image_url
-        if not ref_img:
-            ref_img = "/storage/reference_images/ref_amlodipine.jpg"
 
         message = {
             "id": msg_id,
             "oa_name": "MediGuard AI - Chăm Sóc Cha Mẹ",
             "oa_avatar": "https://img.icons8.com/color/96/zalo.png",
             "recipient_phone": recipient_phone or DEFAULT_CAREGIVER_PHONE,
-            "recipient_name": recipient_name or "Nguyễn Văn Nam (Con trai)",
+            "recipient_name": recipient_name or "",
+            "recipient_user_id": recipient_ids().get(str(elder_id)),
             "elder_name": elder_name,
             "elder_id": elder_id,
             "schedule_id": schedule_id,
@@ -171,10 +170,10 @@ class ZaloService:
             "reference_image_url": ref_img,
             "cv_status": cv_status,
             "confidence_score": round(confidence_score, 2),
-            "elder_speech": elder_speech or "Dạ, Bác đã uống xong thuốc rồi con nhé!",
+            "elder_speech": elder_speech or "",
             "medications": medications,
-            "notes": notes or "Điện thoại trên giá đỡ (Stand) tự động chụp & đối chiếu theo mẫu con đã chia.",
-            "status": "DELIVERED",
+            "notes": notes or "",
+            "status": "PENDING",
             "caregiver_confirmed": False,
             "confirmed_at": None,
             "timestamp": now_str,
@@ -187,21 +186,21 @@ class ZaloService:
             self._messages = self._messages[:100]
         self._save_messages()
 
-        # Phát thông báo WebSocket để giao diện Zalo Mini App cập nhật tức thì
-        broadcast_sync("zalo_message_sent", message)
-
-        logger.info(
-            f"[ZALO OA] Đã gửi báo cáo kèm ảnh cữ {time_period} của {elder_name} "
-            f"đến Zalo con cái ({message['recipient_phone']}). Ảnh: {cap_img}"
-        )
-
-        # Nếu có Zalo OpenAPI Token thật, gọi API Zalo OpenAPI v3
-        if ZALO_ACCESS_TOKEN:
-            try:
-                await self._call_zalo_openapi(message)
-            except Exception as ex:
-                logger.warning(f"Lỗi gửi qua Zalo OpenAPI chính thức: {ex}")
-
+        try:
+            if not ZALO_ACCESS_TOKEN.strip():
+                raise ZaloSendError("NOT_CONFIGURED", "Chưa cấu hình token Zalo OA.", 503, "NOT_SENT")
+            if not message["recipient_user_id"]:
+                raise ZaloSendError("RECIPIENT_NOT_CONFIGURED", "Chưa cấu hình người nhận Zalo cho hồ sơ này.", 503, "NOT_SENT")
+            message["provider_message_id"] = await self._call_zalo_openapi(message)
+            # Provider acceptance does not prove delivery or that the recipient read it.
+            message["status"] = "SENT"
+        except ZaloSendError as exc:
+            message.update(status=exc.delivery_status, error_code=exc.code,
+                           error_detail=exc.detail, http_status=exc.http_status)
+        self._save_messages()
+        event = "zalo_message_sent" if message["status"] == "SENT" else "zalo_message_updated"
+        broadcast_sync(event, message)
+        logger.info("Zalo report %s: %s", msg_id, message["status"])
         return message
 
     async def confirm_message(self, message_id: str, caregiver_name: str = "Nguyễn Văn Nam") -> bool:
@@ -210,9 +209,9 @@ class ZaloService:
             if m["id"] == message_id:
                 m["caregiver_confirmed"] = True
                 m["confirmed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                m["notes"] = f"{m.get('notes', '')} • Con ({caregiver_name}) đã bấm xác nhận an tâm qua Zalo."
+                m["notes"] = f"{m.get('notes', '')} • Người chăm sóc ({caregiver_name}) đã xác nhận trong MediGuard."
                 self._save_messages()
-                broadcast_sync("zalo_message_confirmed", {"message_id": message_id, "confirmed_at": m["confirmed_at"]})
+                broadcast_sync("zalo_message_confirmed", {"message_id": message_id, "elder_id": m.get("elder_id"), "confirmed_at": m["confirmed_at"]})
                 return True
         return False
 
@@ -223,23 +222,51 @@ class ZaloService:
             "access_token": ZALO_ACCESS_TOKEN,
             "Content-Type": "application/json"
         }
+        image_result = (f"Đối chiếu ảnh: {message['cv_status']} (độ tin cậy AI: "
+                        f"{int(message['confidence_score'] * 100)}%)" if message['cv_status'] != "UNVERIFIED"
+                        else "Đối chiếu ảnh: Chưa thực hiện hoặc chưa xác minh")
+        speech_line = f"• Lời người cao tuổi: \"{message['elder_speech']}\"\n" if message['elder_speech'] else ""
         # Cấu hình payload tin nhắn Zalo OA
         payload = {
             "recipient": {
-                "user_id": ZALO_OA_ID
+                "user_id": message["recipient_user_id"]
             },
             "message": {
                 "text": f"🔔 [BÁO CÁO CỰC NHANH - CỮ {message['time_period'].upper()}]\n"
-                        f"Bác {message['elder_name']} đã được camera giá đỡ tự động ghi nhận.\n"
+                        f"Hồ sơ: {message['elder_name']}\n"
                         f"• Thuốc: {', '.join(message['medications'])}\n"
-                        f"• Độ tin cậy AI: {int(message['confidence_score'] * 100)}%\n"
-                        f"• Phản hồi: \"{message['elder_speech']}\"\n\n"
-                        f"👉 Mở Zalo Mini App để xem ảnh chụp ngăn thuốc đối chiếu trực tiếp!"
+                        f"• {image_result}\n"
+                        f"{speech_line}\n"
+                        f"{message['notes']}\n"
+                        f"👉 Mở MediGuard để xem chi tiết báo cáo."
             }
         }
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            resp = await client.post(endpoint, json=payload, headers=headers)
-            logger.info(f"Zalo OpenAPI Response: status={resp.status_code}, data={resp.text}")
+        if len(payload["message"]["text"]) > 2000:
+            raise ZaloSendError("MESSAGE_TOO_LONG", "Nội dung tin Zalo vượt quá 2.000 ký tự.", 422, "NOT_SENT")
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.post(endpoint, json=payload, headers=headers)
+                resp.raise_for_status()
+        except httpx.TimeoutException as exc:
+            raise ZaloSendError("TIMEOUT", "Zalo chưa phản hồi; chưa xác định tin đã gửi hay chưa.", 504, "UNKNOWN") from exc
+        except httpx.HTTPStatusError as exc:
+            delivery_status = "UNKNOWN" if exc.response.status_code >= 500 else "FAILED"
+            raise ZaloSendError("HTTP_ERROR", "Zalo trả lỗi; chưa xác nhận gửi thành công.", delivery_status=delivery_status) from exc
+        except httpx.RequestError as exc:
+            raise ZaloSendError("NETWORK_ERROR", "Mất kết nối Zalo; chưa xác định tin đã gửi hay chưa.", delivery_status="UNKNOWN") from exc
+        try:
+            result = resp.json()
+        except ValueError as exc:
+            raise ZaloSendError("INVALID_RESPONSE", "Phản hồi Zalo không hợp lệ.", delivery_status="UNKNOWN") from exc
+        if not isinstance(result, dict) or type(result.get("error")) is not int:
+            raise ZaloSendError("INVALID_RESPONSE", "Phản hồi Zalo không hợp lệ.", delivery_status="UNKNOWN")
+        if result["error"] != 0:
+            raise ZaloSendError("PROVIDER_REJECTED", "Zalo từ chối tin nhắn; kiểm tra token và quyền gửi tới người nhận.")
+        data = result.get("data")
+        message_id = data.get("message_id") if isinstance(data, dict) else None
+        if not isinstance(message_id, str) or not message_id.strip():
+            raise ZaloSendError("INVALID_RESPONSE", "Zalo chưa trả mã tin nhắn xác nhận.", delivery_status="UNKNOWN")
+        return message_id
 
 
 # Singleton instance

@@ -1,10 +1,8 @@
 # ==============================================================================
 # MEDIGUARD CARE - PRODUCTION DOCKER COMPOSE ORCHESTRATION
 # Modular Monolith -> Microservices Architecture
-# Backend (FastAPI), Frontend (Next.js), PostgreSQL 16, Redis, MinIO S3
+# Backend (FastAPI), Frontend (Vite), PostgreSQL 16, Redis, MinIO S3
 # ==============================================================================
-
-version: "3.9"
 
 services:
   # ----------------------------------------------------------------------------
@@ -16,10 +14,10 @@ services:
     restart: always
     environment:
       POSTGRES_USER: mediguard
-      POSTGRES_PASSWORD: mediguard_secure_pwd
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: mediguard_db
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -36,7 +34,7 @@ services:
     container_name: mediguard-redis
     restart: always
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -53,17 +51,33 @@ services:
     container_name: mediguard-minio
     restart: always
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
     command: server /data --console-address ":9001"
     volumes:
       - minio_data:/data
 
   # ----------------------------------------------------------------------------
-  # 4. BACKEND API (FastAPI, Python 3.11+, WebSockets)
+  # 4. SCHEMA MIGRATION (must finish before the API starts)
+  # ----------------------------------------------------------------------------
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg2://mediguard:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/mediguard_db
+      SECRET_KEY: ${SECRET_KEY:?Set a unique SECRET_KEY in .env}
+    command: python -m alembic upgrade head
+    restart: "no"
+
+  # ----------------------------------------------------------------------------
+  # 5. BACKEND API (FastAPI, Python 3.11+, WebSockets)
   # ----------------------------------------------------------------------------
   backend:
     build:
@@ -74,39 +88,30 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+asyncpg://mediguard:mediguard_secure_pwd@postgres:5432/mediguard_db
+      DATABASE_URL: postgresql+psycopg2://mediguard:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/mediguard_db
+      SECRET_KEY: ${SECRET_KEY:?Set a unique SECRET_KEY in .env}
+      ENV: prod
+      SEED_DEMO_DATA: "false"
       REDIS_URL: redis://redis:6379/0
       S3_ENDPOINT: minio:9000
-      S3_ACCESS_KEY: minioadmin
-      S3_SECRET_KEY: minioadmin
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-mock-gemini-key}
+      S3_ACCESS_KEY: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-20b}
       TELEPHONY_PROVIDER: stringee
       HOTLINE_EMERGENCY_TRANSFER: "19001115"
     ports:
       - "8000:8000"
+    volumes:
+      - backend_storage:/app/storage
 
   # ----------------------------------------------------------------------------
-  # 5. CELERY WORKER (Call Scheduler & Retry Engine)
-  # ----------------------------------------------------------------------------
-  celery_worker:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    container_name: mediguard-celery-worker
-    restart: always
-    depends_on:
-      - backend
-      - redis
-    command: celery -A app.workers.call_scheduler worker --loglevel=info
-    environment:
-      DATABASE_URL: postgresql+asyncpg://mediguard:mediguard_secure_pwd@postgres:5432/mediguard_db
-      REDIS_URL: redis://redis:6379/0
-
-  # ----------------------------------------------------------------------------
-  # 6. FRONTEND (Next.js 15 Caregiver & Clinical Triage Dashboard)
+  # 6. FRONTEND (Vite React Caregiver & Clinical Triage Dashboard)
   # ----------------------------------------------------------------------------
   frontend:
     build:
@@ -117,12 +122,12 @@ services:
     depends_on:
       - backend
     environment:
-      NEXT_PUBLIC_API_URL: http://localhost:8000
-      NEXT_PUBLIC_WS_URL: ws://localhost:8000/ws/triage
+      VITE_API_PROXY_TARGET: http://backend:8000
     ports:
-      - "3000:3000"
+      - "5173:5173"
 
 volumes:
   postgres_data:
   redis_data:
   minio_data:
+  backend_storage:

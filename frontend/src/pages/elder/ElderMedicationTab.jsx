@@ -1,12 +1,14 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   fetchSchedules,
+  fetchElders,
   respondSchedule,
   triggerReminder,
   connectRealtimeUpdates
 } from '../../services/api';
 import { playChimeSound } from '../../utils/soundEffects';
 import { playVoiceSpeech, unlockAllAudio } from '../../services/voiceService';
+import { formatElderSalutation } from '../../utils/elderProfile';
 
 const SNOOZE_MINUTES = 15;
 const SNOOZE_MS = SNOOZE_MINUTES * 60 * 1000;
@@ -14,11 +16,34 @@ const SNOOZE_MS = SNOOZE_MINUTES * 60 * 1000;
 export default function ElderMedicationTab({
   currentUser,
   elderId = null,
+  elderProfile = null,
   onOpenVoice,
   onOpenPillScanner,
   onOpenSOS
 }) {
   const targetElderId = elderId || (currentUser?.role === 'ELDER' ? (currentUser.user_id || currentUser.id) : null);
+  const [internalProfile, setInternalProfile] = useState(elderProfile);
+
+  useEffect(() => {
+    if (elderProfile) {
+      setInternalProfile(elderProfile);
+      return;
+    }
+    if (targetElderId) {
+      fetchElders()
+        .then((list) => {
+          if (Array.isArray(list)) {
+            const found = list.find((e) => e.id === Number(targetElderId));
+            if (found) setInternalProfile(found);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [elderProfile, targetElderId]);
+
+  const activeProfile = internalProfile || elderProfile || (currentUser?.role === 'ELDER' ? currentUser : null);
+  const salutationInfo = formatElderSalutation(activeProfile);
+
   const [schedules, setSchedules] = useState([]);
   const [selectedSchedule, setSelectedSchedule] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -53,14 +78,14 @@ export default function ElderMedicationTab({
     return () => clearInterval(interval);
   }, []);
 
-  // Lời chào theo thời gian trong ngày
+  // Lời chào theo thời gian trong ngày dựa trên hồ sơ người cần theo dõi
   const getGreeting = () => {
     const hour = new Date().getHours();
-    const name = currentUser?.full_name ? currentUser.full_name.split(' ').pop() : 'An';
-    if (hour < 11) return `Chào buổi sáng, Bác ${name}!`;
-    if (hour < 14) return `Chào buổi trưa, Bác ${name}!`;
-    if (hour < 18) return `Chào buổi chiều, Bác ${name}!`;
-    return `Chào buổi tối, Bác ${name}!`;
+    const salutation = salutationInfo.salutation;
+    if (hour < 11) return `Chào buổi sáng, ${salutation}!`;
+    if (hour < 14) return `Chào buổi trưa, ${salutation}!`;
+    if (hour < 18) return `Chào buổi chiều, ${salutation}!`;
+    return `Chào buổi tối, ${salutation}!`;
   };
 
   // Ngày hiện tại định dạng tiếng Việt
@@ -139,9 +164,10 @@ export default function ElderMedicationTab({
     const h = now.getHours();
     const m = now.getMinutes();
     const timeVoice = `${h} giờ ${m > 0 ? `${m} phút` : 'đúng'}`;
+    const honorific = salutationInfo.honorific;
     const medSummary = selectedSchedule
-      ? `Hôm nay Bác có cữ thuốc ${selectedSchedule.time_period.toLowerCase()} lúc ${selectedSchedule.target_time}. Bác nhớ uống đúng giờ và uống kèm nước ấm nhé!`
-      : 'Hôm nay Bác đã hoàn thành các cữ thuốc đúng giờ. Chúc Bác thật nhiều sức khỏe!';
+      ? `Hôm nay ${honorific} có cữ thuốc ${selectedSchedule.time_period.toLowerCase()} lúc ${selectedSchedule.target_time}. ${honorific} nhớ uống đúng giờ và uống kèm nước ấm nhé!`
+      : `Hôm nay ${honorific} đã hoàn thành các cữ thuốc đúng giờ. Chúc ${honorific} thật nhiều sức khỏe!`;
     const fullText = `${greeting} Bây giờ là ${timeVoice}, ${dateText}. ${medSummary}`;
 
     try {
@@ -349,10 +375,10 @@ export default function ElderMedicationTab({
             <span className="material-symbols-outlined text-[36px] text-primary">task_alt</span>
           </div>
           <span className="font-headline-md text-headline-md font-bold text-primary mb-1">
-            Bác đã uống thuốc cữ {takenInfo.period}!
+            {salutationInfo.honorific} đã uống thuốc cữ {takenInfo.period}!
           </span>
           <p className="font-body-lg text-body-lg text-on-surface-variant max-w-sm mb-4">
-            Đã gửi thông báo an tâm tới người nhà của Bác.
+            Đã gửi thông báo an tâm tới người nhà của {salutationInfo.honorific}.
           </p>
 
           {errorMessage && (
@@ -384,10 +410,10 @@ export default function ElderMedicationTab({
             <span className="material-symbols-outlined text-[34px]">medication</span>
           </div>
           <span className="font-headline-sm text-headline-sm font-bold text-on-surface mb-1">
-            Hôm nay Bác chưa có cữ thuốc nào
+            Hôm nay {salutationInfo.honorific} chưa có cữ thuốc nào
           </span>
           <p className="font-body-md text-body-md text-on-surface-variant max-w-sm">
-            Người nhà chưa tạo lịch uống thuốc cho Bác. Nếu cần hỗ trợ, Bác hãy bấm nút gọi người thân.
+            Người nhà chưa tạo lịch uống thuốc cho {salutationInfo.honorific}. Nếu cần hỗ trợ, {salutationInfo.honorific} hãy bấm nút gọi người thân.
           </p>
         </div>
       ) : (

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import {
   HeartPulse,
   Lock,
@@ -14,7 +14,7 @@ import {
   Camera,
   Mic
 } from 'lucide-react';
-import { loginUser, registerUser, fetchUsers, setStoredUser } from '../../services/api';
+import { loginUser, registerUser, setStoredUser, establishMediaSession } from '../../services/api';
 
 export default function Login({ onLoginSuccess }) {
   const [activeTab, setActiveTab] = useState('login'); // 'login' | 'register'
@@ -29,17 +29,6 @@ export default function Login({ onLoginSuccess }) {
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
-  const [availableUsers, setAvailableUsers] = useState([]);
-
-  useEffect(() => {
-    let isMounted = true;
-    fetchUsers().then((users) => {
-      if (isMounted && users && users.length > 0) {
-        setAvailableUsers(users);
-      }
-    });
-    return () => { isMounted = false; };
-  }, []);
 
   const handleQuickLogin = (u) => {
     setUsername(u.username);
@@ -63,10 +52,9 @@ export default function Login({ onLoginSuccess }) {
       if (activeTab === 'login') {
         const result = await loginUser(username.trim(), password);
         setStoredUser(result, rememberMe);
+        await establishMediaSession();
         setSuccessMessage('Đăng nhập thành công. Đang mở hệ thống MediGuard AI...');
-        setTimeout(() => {
-          onLoginSuccess(result);
-        }, 350);
+        setTimeout(() => onLoginSuccess(result), 350);
       } else {
         if (!fullName.trim()) {
           setErrorMessage('Vui lòng nhập họ và tên người dùng.');
@@ -83,6 +71,7 @@ export default function Login({ onLoginSuccess }) {
         });
 
         setStoredUser(result, rememberMe);
+        await establishMediaSession();
         setSuccessMessage('Đã khởi tạo hồ sơ mới thành công.');
         setTimeout(() => {
           onLoginSuccess(result);

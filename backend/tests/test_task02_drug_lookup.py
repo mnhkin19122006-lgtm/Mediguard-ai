@@ -6,8 +6,9 @@ from main import app
 from app.database import SessionLocal
 from app.models.user import User, Role
 from app.core.security import create_access_token
+from tests.auth_helpers import ELDER_HEADERS
 
-client = TestClient(app)
+client = TestClient(app, headers=ELDER_HEADERS)
 
 
 def get_token(user_id: int) -> str:

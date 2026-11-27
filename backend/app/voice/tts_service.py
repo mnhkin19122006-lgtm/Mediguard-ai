@@ -10,7 +10,7 @@ from pathlib import Path
 
 import edge_tts
 
-from app.config import AUDIO_CACHE_DIR, DEFAULT_VIETNAMESE_VOICE, DEFAULT_VOICE_RATE
+from app.config import AUDIO_CACHE_DIR, DEFAULT_VIETNAMESE_VOICE, DEFAULT_VOICE_RATE, SECRET_KEY
 from app.voice.dialogue_manager import (
     get_reminder_dialogue,
     get_intake_confirmed_dialogue,
@@ -88,13 +88,13 @@ def sanitize_tts_params(voice: str | None, rate: str | float | None, volume: str
     if isinstance(rate, (int, float)):
         pct = int((rate - 1.0) * 100) if rate != 1.0 else 0
         r = f"{pct:+d}%"
-    elif isinstance(rate, str) and rate.endswith("%"):
+    elif isinstance(rate, str) and re.fullmatch(r"[+-]\d+%", rate):
         r = rate
     else:
         r = "+0%"
 
     # Volume: chuỗi phần trăm (VD: "+0%", "+50%")
-    if isinstance(volume, str) and volume.endswith("%"):
+    if isinstance(volume, str) and re.fullmatch(r"[+-]\d+%", volume):
         vol = volume
     else:
         vol = "+0%"
@@ -107,7 +107,10 @@ def get_tts_filename(text: str, voice: str, rate: str = "+0%", volume: str = "+0
     Tạo tên file dạng băm nhất quán theo nội dung văn bản, giọng đọc, tốc độ đọc và âm lượng.
     Giúp tái sử dụng file đã sinh (cache), không cần gọi lại Edge-TTS qua mạng.
     """
-    hash_key = hashlib.md5(f"{voice}_{rate}_{volume}_{text.strip()}".encode("utf-8")).hexdigest()[:16]
+    hash_key = hashlib.blake2b(
+        f"{voice}_{rate}_{volume}_{text.strip()}".encode("utf-8"),
+        key=SECRET_KEY.encode("utf-8"), digest_size=16,
+    ).hexdigest()
     filename = f"tts_{hash_key}.mp3"
     filepath = AUDIO_CACHE_DIR / filename
     return filename, filepath

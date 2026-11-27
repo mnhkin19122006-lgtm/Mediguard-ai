@@ -26,15 +26,21 @@ import {
   fetchMedications,
   fetchLogs,
   fetchSymptoms,
-  registerUser
+  createLinkedElder
 } from '../../services/api';
 import StatusBadge from '../../components/StatusBadge';
 import MedicationList from './MedicationList';
 
+const emptyClinicalMeta = () => ({
+  age: '', bloodType: '', conditions: '', allergies: '',
+  hospital: '', doctor: '', emergencyPhone: '', address: ''
+});
+
 export default function RelativeManager({
   elderId = null,
   currentUser = null,
-  onSelectElder = null
+  onSelectElder = null,
+  onEldersUpdated = null
 }) {
   const [elders, setElders] = useState([]);
   const [schedules, setSchedules] = useState([]);
@@ -51,22 +57,13 @@ export default function RelativeManager({
     setTimeout(() => setFeedbackToast(null), 4000);
   };
 
-  // Hồ sơ lâm sàng bổ sung (lưu localStorage theo elderId để giữ nguyên khi demo)
+  // Thông tin bổ sung lưu trên thiết bị hiện tại, tách theo từng người bệnh.
   const [clinicalMeta, setClinicalMeta] = useState(() => {
     try {
       const saved = localStorage.getItem(`mediguard_elder_meta_${elderId}`);
       if (saved) return JSON.parse(saved);
     } catch (e) {}
-    return {
-      age: 72,
-      bloodType: 'O+',
-      conditions: 'Tăng huyết áp độ 2, Rối loạn tuần hoàn não, Đái tháo đường tuýp 2',
-      allergies: 'Không dị ứng kháng sinh nhóm Penicillin',
-      hospital: 'Bệnh viện Lão khoa Trung ương',
-      doctor: 'BS.CKII Trần Minh Hoàng',
-      emergencyPhone: '0987 654 321 (Anh Nam - Con trai)',
-      address: 'Quận Đống Đa, Hà Nội'
-    };
+    return emptyClinicalMeta();
   });
   const [isEditingMeta, setIsEditingMeta] = useState(false);
 
@@ -75,6 +72,7 @@ export default function RelativeManager({
   const [newFullName, setNewFullName] = useState('');
   const [newUsername, setNewUsername] = useState('');
   const [newPhone, setNewPhone] = useState('');
+  const [newPassword, setNewPassword] = useState('');
   const [isCreating, setIsCreating] = useState(false);
   const [createError, setCreateError] = useState('');
 
@@ -109,9 +107,11 @@ export default function RelativeManager({
     try {
       const saved = localStorage.getItem(`mediguard_elder_meta_${activeElderId}`);
       if (saved) {
-        setClinicalMeta(JSON.parse(saved));
+        setClinicalMeta({ ...emptyClinicalMeta(), ...JSON.parse(saved) });
+      } else {
+        setClinicalMeta(emptyClinicalMeta());
       }
-    } catch (e) {}
+    } catch (e) { setClinicalMeta(emptyClinicalMeta()); }
   }, [activeElderId]);
 
   const handleSaveMeta = (e) => {
@@ -126,28 +126,29 @@ export default function RelativeManager({
   const handleCreateElder = async (e) => {
     e.preventDefault();
     setCreateError('');
-    if (!newFullName.trim() || !newUsername.trim()) {
-      setCreateError('Vui lòng nhập họ tên và mã tài khoản thiết bị cho người thân.');
+    if (!newFullName.trim() || !newUsername.trim() || newPassword.length < 8) {
+      setCreateError('Vui lòng nhập họ tên, tên tài khoản và mật khẩu ít nhất 8 ký tự.');
       return;
     }
     setIsCreating(true);
     try {
-      const created = await registerUser({
+      const created = await createLinkedElder({
         username: newUsername.trim(),
-        password: '123456',
+        password: newPassword,
         full_name: newFullName.trim(),
-        role: 'ELDER',
         phone_number: newPhone.trim() || null
       });
       setIsAddModalOpen(false);
       setNewFullName('');
       setNewUsername('');
       setNewPhone('');
+      setNewPassword('');
       showToast(`Đã tạo hồ sơ cho "${newFullName.trim()}" thành công.`);
-      await loadAll();
-      if (onSelectElder && created?.user_id) {
-        onSelectElder(created.user_id);
+      if (onEldersUpdated) await onEldersUpdated();
+      if (onSelectElder && created?.id) {
+        onSelectElder(created.id);
       }
+      await loadAll();
     } catch (err) {
       setCreateError(err.message || 'Không thể tạo hồ sơ mới.');
     } finally {
@@ -155,11 +156,11 @@ export default function RelativeManager({
     }
   };
 
-  const currentProfile = elders.find((e) => e.id === activeElderId) || elders[0] || {
+  const currentProfile = elders.find((e) => e.id === activeElderId) || {
     id: activeElderId,
-    full_name: 'Bác Nguyễn Văn Ba',
-    username: 'ong_ba',
-    phone_number: '0901 234 567'
+    full_name: 'Chưa chọn người thân',
+    username: 'Chưa có',
+    phone_number: null
   };
 
   return (
@@ -266,19 +267,19 @@ export default function RelativeManager({
                 </span>
               </div>
               <p className="text-xs sm:text-sm text-slate-300 mt-1">
-                Tài khoản thiết bị: <span className="font-mono text-white font-semibold">{currentProfile.username}</span> • Tuổi: <strong className="text-white">{clinicalMeta.age}</strong> • Nhóm máu: <strong className="text-[#5EEAD4] font-mono">{clinicalMeta.bloodType}</strong>
+                Tài khoản thiết bị: <span className="font-mono text-white font-semibold">{currentProfile.username}</span> • Tuổi: <strong className="text-white">{clinicalMeta.age || 'Chưa cập nhật'}</strong> • Nhóm máu: <strong className="text-[#5EEAD4] font-mono">{clinicalMeta.bloodType || 'Chưa cập nhật'}</strong>
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            <a
-              href={`tel:${currentProfile.phone_number || '0901234567'}`}
+            {currentProfile.phone_number && <a
+              href={`tel:${currentProfile.phone_number}`}
               className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold flex items-center gap-2 border border-white/15 transition-colors"
             >
               <Phone className="w-4 h-4 text-[#5EEAD4]" />
-              <span>Gọi trực tiếp ({currentProfile.phone_number || '0901 234 567'})</span>
-            </a>
+              <span>Gọi trực tiếp ({currentProfile.phone_number})</span>
+            </a>}
             <button
               onClick={() => setIsEditingMeta(!isEditingMeta)}
               className="px-4 py-2.5 rounded-xl bg-[#0D9488] hover:bg-[#0F766E] text-white text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer"
@@ -384,7 +385,7 @@ export default function RelativeManager({
                 <span>Chẩn đoán & Bệnh nền</span>
               </div>
               <p className="text-xs sm:text-sm font-semibold text-[#0B1F3A] dark:text-white leading-relaxed">
-                {clinicalMeta.conditions}
+                {clinicalMeta.conditions || 'Chưa cập nhật'}
               </p>
             </div>
 
@@ -394,10 +395,10 @@ export default function RelativeManager({
                 <span>Đơn vị & Bác sĩ điều trị</span>
               </div>
               <p className="text-xs sm:text-sm font-semibold text-[#0B1F3A] dark:text-white">
-                {clinicalMeta.hospital}
+                {clinicalMeta.hospital || 'Chưa cập nhật'}
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                {clinicalMeta.doctor}
+                {clinicalMeta.doctor || 'Chưa cập nhật'}
               </p>
             </div>
 
@@ -407,7 +408,7 @@ export default function RelativeManager({
                 <span>Lưu ý dị ứng & An toàn</span>
               </div>
               <p className="text-xs sm:text-sm font-semibold text-[#0B1F3A] dark:text-white leading-relaxed">
-                {clinicalMeta.allergies}
+                {clinicalMeta.allergies || 'Chưa cập nhật'}
               </p>
             </div>
 
@@ -417,10 +418,10 @@ export default function RelativeManager({
                 <span>Người chăm sóc chính</span>
               </div>
               <p className="text-xs sm:text-sm font-semibold text-[#0B1F3A] dark:text-white">
-                {clinicalMeta.emergencyPhone}
+                {clinicalMeta.emergencyPhone || 'Chưa cập nhật'}
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex items-center gap-1">
-                <MapPin className="w-3 h-3 shrink-0" /> {clinicalMeta.address}
+                <MapPin className="w-3 h-3 shrink-0" /> {clinicalMeta.address || 'Chưa cập nhật'}
               </p>
             </div>
           </div>
@@ -545,7 +546,9 @@ export default function RelativeManager({
                         <td className="ui-table-td text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
                           <div className="font-semibold text-[#0B1F3A] dark:text-white flex items-center gap-1">
                             <CheckCircle2 className="w-3.5 h-3.5 text-[#0D9488]" />
-                            <span>Người duyệt #{sch.verified_by || 2}</span>
+                            <span>
+                              {sch.verified_by ? `Người duyệt #${sch.verified_by}` : 'Chưa có người duyệt'}
+                            </span>
                           </div>
                           <span className="font-mono text-[11px] text-slate-400">
                             {sch.verified_at ? new Date(sch.verified_at).toLocaleDateString('vi-VN') : 'Đã xác minh'}
@@ -762,6 +765,18 @@ export default function RelativeManager({
                   onChange={(e) => setNewPhone(e.target.value)}
                   placeholder="Ví dụ: 0912 345 678"
                   className="ui-input font-mono"
+                />
+              </div>
+              <div>
+                <label className="ui-label">Mật khẩu đăng nhập cho người thân *</label>
+                <input
+                  type="password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  minLength={8}
+                  autoComplete="new-password"
+                  placeholder="Ít nhất 8 ký tự"
+                  className="ui-input"
                 />
               </div>
 

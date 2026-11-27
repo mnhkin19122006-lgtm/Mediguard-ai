@@ -83,6 +83,7 @@ export default function ElderSymptomReport({ onBack, currentUser, elderId = null
   const [interimText, setInterimText] = useState('');
   const [speechError, setSpeechError] = useState(null);
   const recognizerRef = useRef(null);
+  const alertRequestIdRef = useRef(null);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [reportedResult, setReportedResult] = useState(null);
@@ -199,13 +200,17 @@ export default function ElderSymptomReport({ onBack, currentUser, elderId = null
         setSpeechError('Chưa chọn hồ sơ người cao tuổi để báo cáo triệu chứng.');
         return;
       }
+      if (!alertRequestIdRef.current || alertRequestIdRef.current.text !== rawText) {
+        alertRequestIdRef.current = { text: rawText, id: crypto.randomUUID() };
+      }
       const res = await reportSymptom(
         targetElderId,
         rawText,
         usedSeverity,
         descOverride || rawText,
         '',
-        usedSource
+        usedSource,
+        alertRequestIdRef.current.id
       );
 
       setReportedResult({
@@ -239,6 +244,7 @@ export default function ElderSymptomReport({ onBack, currentUser, elderId = null
   };
 
   const handleReportAnother = () => {
+    alertRequestIdRef.current = null;
     setReportedResult(null);
     clearText();
     setSeverity('Trung bình');

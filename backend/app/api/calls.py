@@ -8,7 +8,8 @@ from sqlalchemy.orm import Session
 from sqlalchemy import desc
 
 from app.database import get_db
-from app.models.user import User
+from app.models.user import User, Role, caregiver_elder_link
+from app.core.security import get_current_user, require_admin, require_caregiver_or_admin, require_elder_access
 from app.models.schedule import Schedule
 from app.models.medication import Medication
 from app.models.interaction_log import InteractionLog
@@ -32,6 +33,33 @@ router = APIRouter(prefix="/api/calls", tags=["AI Calls"])
 
 # Lưu bộ câu hỏi đã duyệt trong bộ nhớ / runtime (có thể cập nhật qua API)
 _RUNTIME_APPROVED_QUESTIONS = list(DEFAULT_APPROVED_QUESTIONS)
+
+
+def _accessible_reports(db: Session, user: User, elder_id: Optional[int]):
+    query = db.query(AICallReport)
+    if elder_id is not None:
+        require_elder_access(elder_id, user)
+        return query.filter(AICallReport.elder_id == elder_id)
+    if user.role == Role.ADMIN:
+        return query
+    if user.role == Role.ELDER:
+        return query.filter(AICallReport.elder_id == user.id)
+    return query.filter(AICallReport.elder_id.in_(
+        db.query(caregiver_elder_link.c.elder_id).filter(
+            caregiver_elder_link.c.caregiver_id == user.id
+        )
+    ))
+
+
+def _validate_schedule(db: Session, schedule_id: Optional[int], elder_id: int):
+    if schedule_id is None:
+        return None
+    schedule = db.query(Schedule).filter(Schedule.id == schedule_id).first()
+    if schedule is None:
+        raise HTTPException(404, "Không tìm thấy lịch thuốc")
+    if schedule.elder_id != elder_id:
+        raise HTTPException(403, "Lịch thuốc không thuộc người cao tuổi này")
+    return schedule
 
 
 # Schemas Pydantic
@@ -71,13 +99,13 @@ class UpdateQuestionsRequest(BaseModel):
 # 1. BỘ CÂU HỎI LÂM SÀNG ĐÃ ĐƯỢC DUYỆT
 # ----------------------------------------------------------------------
 @router.get("/questions")
-def get_approved_questions():
+def get_approved_questions(current_user: User = Depends(get_current_user)):
     """Lấy danh sách các câu hỏi lâm sàng đã được phê duyệt để AI sử dụng."""
     return _RUNTIME_APPROVED_QUESTIONS
 
 
 @router.post("/questions")
-def update_approved_questions(req: UpdateQuestionsRequest):
+def update_approved_questions(req: UpdateQuestionsRequest, current_user: User = Depends(require_admin)):
     """Cập nhật hoặc tùy biến bộ câu hỏi đã được duyệt bởi nhân viên y tế."""
     global _RUNTIME_APPROVED_QUESTIONS
     _RUNTIME_APPROVED_QUESTIONS = req.questions
@@ -88,22 +116,21 @@ def update_approved_questions(req: UpdateQuestionsRequest):
 # 2. TỰ ĐỘNG GỌI ĐIỆN HỎI THĂM BỆNH NHÂN (KÍCH HOẠT / THỰC HIỆN)
 # ----------------------------------------------------------------------
 @router.post("/trigger")
-def trigger_ai_call(req: TriggerCallRequest, db: Session = Depends(get_db)):
+def trigger_ai_call(req: TriggerCallRequest, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """
     Kích hoạt cuộc gọi hỏi thăm tự động đến bệnh nhân:
     - Thu thập thông tin cữ thuốc đã được phê duyệt của bệnh nhân.
     - Soạn thảo câu hỏi cá nhân hóa cho cữ thuốc.
     - Phát tín hiệu cuộc gọi đến thiết bị Kiosk / Tablet của Bác qua WebSocket.
     """
-    elder = db.query(User).filter(User.id == req.elder_id).first()
+    require_elder_access(req.elder_id, current_user)
+    elder = db.query(User).filter(User.id == req.elder_id, User.role == Role.ELDER, User.is_active.is_(True)).first()
     if not elder:
         raise HTTPException(status_code=404, detail="Không tìm thấy thông tin bệnh nhân")
 
     # Lấy thông tin cữ thuốc nếu có
-    sch = None
+    sch = _validate_schedule(db, req.schedule_id, req.elder_id)
     med_names = []
-    if req.schedule_id:
-        sch = db.query(Schedule).filter(Schedule.id == req.schedule_id).first()
     if not sch:
         # Lấy cữ thuốc gần nhất hôm nay
         sch = db.query(Schedule).filter(Schedule.elder_id == req.elder_id, Schedule.is_active == True).first()
@@ -157,7 +184,7 @@ def trigger_ai_call(req: TriggerCallRequest, db: Session = Depends(get_db)):
 # 3. TIẾP NHẬN KẾT QUẢ & TỰ ĐỘNG TẠO BÁO CÁO CÓ CẤU TRÚC
 # ----------------------------------------------------------------------
 @router.post("/submit-result")
-async def submit_call_result(req: SubmitCallResultRequest, db: Session = Depends(get_db)):
+async def submit_call_result(req: SubmitCallResultRequest, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """
     Tiếp nhận nội dung cuộc gọi vừa hoàn tất (hoặc không nghe máy):
     1. Chuyển nội dung đối thoại thành bản ghi lâm sàng có cấu trúc bằng AI.
@@ -165,11 +192,13 @@ async def submit_call_result(req: SubmitCallResultRequest, db: Session = Depends
     3. Lưu trữ vào cơ sở dữ liệu và ghi nhật ký kiểm toán bất biến.
     4. Bắn thông báo khẩn qua WebSocket, Zalo, Telegram nếu cần can thiệp.
     """
-    elder = db.query(User).filter(User.id == req.elder_id).first()
+    require_elder_access(req.elder_id, current_user)
+    _validate_schedule(db, req.schedule_id, req.elder_id)
+    elder = db.query(User).filter(User.id == req.elder_id, User.role == Role.ELDER, User.is_active.is_(True)).first()
     if not elder:
         raise HTTPException(status_code=404, detail="Không tìm thấy người cao tuổi")
 
-    transcript_dicts = [t.dict() for t in req.transcript]
+    transcript_dicts = [t.model_dump() for t in req.transcript]
 
     # Phân tích nội dung và sinh báo cáo có cấu trúc
     report_data = analyze_transcript_and_generate_report(
@@ -207,7 +236,8 @@ async def submit_call_result(req: SubmitCallResultRequest, db: Session = Depends
     db.refresh(call_report)
 
     # Ghi nhận vào chuỗi sự kiện kiểm toán bất biến InteractionLog
-    event_type = "user_responded" if req.call_status == CallStatus.COMPLETED else "alert"
+    # A completed AI call does not prove that medication was taken.
+    event_type = "call_completed" if req.call_status == CallStatus.COMPLETED else "alert"
     audit_log = InteractionLog(
         schedule_id=req.schedule_id,
         elder_id=elder.id,
@@ -247,6 +277,7 @@ async def submit_call_result(req: SubmitCallResultRequest, db: Session = Depends
     if call_report.requires_followup:
         broadcast_sync("urgent_callback_alert", {
             "report_id": call_report.id,
+            "elder_id": elder.id,
             "elder_name": elder.full_name,
             "priority": call_report.followup_priority,
             "reason": call_report.followup_reason,
@@ -283,13 +314,12 @@ def get_call_reports(
     elder_id: Optional[int] = None,
     requires_followup: Optional[bool] = None,
     handled: Optional[bool] = None,
-    limit: int = Query(50, le=100),
+    limit: int = Query(50, ge=1, le=100),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     """Lấy danh sách các báo cáo cuộc gọi có cấu trúc với bộ lọc linh hoạt."""
-    query = db.query(AICallReport)
-    if elder_id:
-        query = query.filter(AICallReport.elder_id == elder_id)
+    query = _accessible_reports(db, current_user, elder_id)
     if requires_followup is not None:
         query = query.filter(AICallReport.requires_followup == requires_followup)
     if handled is not None:
@@ -333,7 +363,7 @@ def get_call_reports(
 # 5. DANH SÁCH BỆNH NHÂN CẦN NHÂN VIÊN Y TẾ LIÊN HỆ LẠI (TRIAGE QUEUE)
 # ----------------------------------------------------------------------
 @router.get("/callbacks")
-def get_pending_callbacks(elder_id: Optional[int] = None, db: Session = Depends(get_db)):
+def get_pending_callbacks(elder_id: Optional[int] = None, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """
     Lấy danh sách các trường hợp phát hiện CẦN NHÂN VIÊN LIÊN HỆ LẠI:
     - Bệnh nhân không nghe máy
@@ -341,12 +371,10 @@ def get_pending_callbacks(elder_id: Optional[int] = None, db: Session = Depends(
     - Câu trả lời bất thường (chưa uống thuốc, triệu chứng nguy hiểm)
     Sắp xếp ưu tiên: CRITICAL -> HIGH -> MEDIUM -> LOW.
     """
-    query = db.query(AICallReport).filter(
+    query = _accessible_reports(db, current_user, elder_id).filter(
         AICallReport.requires_followup == True,
         AICallReport.handled_by_staff == False,
     )
-    if elder_id:
-        query = query.filter(AICallReport.elder_id == elder_id)
 
     reports = query.order_by(desc(AICallReport.call_time)).all()
 
@@ -390,6 +418,7 @@ def resolve_callback(
     report_id: int,
     req: ResolveCallbackRequest,
     db: Session = Depends(get_db),
+    current_user: User = Depends(require_caregiver_or_admin),
 ):
     """
     Nhân viên y tế sau khi gọi lại bệnh nhân bấm xác nhận đã xử lý,
@@ -398,11 +427,12 @@ def resolve_callback(
     report = db.query(AICallReport).filter(AICallReport.id == report_id).first()
     if not report:
         raise HTTPException(status_code=404, detail="Không tìm thấy báo cáo cuộc gọi")
+    require_elder_access(report.elder_id, current_user)
 
     report.handled_by_staff = True
     report.handled_at = datetime.utcnow()
-    report.handled_by_name = req.handled_by_name or "Nhân viên y tế trực"
-    report.handled_by_user_id = req.handled_by_user_id
+    report.handled_by_name = current_user.full_name
+    report.handled_by_user_id = current_user.id
     report.staff_notes = req.staff_notes
 
     # Ghi nhận vào chuỗi sự kiện kiểm toán bất biến
@@ -411,7 +441,7 @@ def resolve_callback(
         schedule_id=report.schedule_id,
         elder_id=report.elder_id,
         event_type="caregiver_confirmed",
-        confirmed_by=req.handled_by_user_id or 2,
+        confirmed_by=current_user.id,
         response_content="Nhân viên y tế đã gọi lại hỗ trợ",
         notes=f"Đã xử lý can thiệp cho cuộc gọi #{report.id}: {req.staff_notes}",
         timestamp=datetime.utcnow(),
@@ -421,6 +451,7 @@ def resolve_callback(
 
     broadcast_sync("callback_resolved", {
         "report_id": report.id,
+        "elder_id": report.elder_id,
         "elder_name": elder.full_name if elder else "Bệnh nhân",
         "handled_by": report.handled_by_name,
         "staff_notes": report.staff_notes,
@@ -437,11 +468,9 @@ def resolve_callback(
 # 7. THỐNG KÊ TỔNG ĐÀI AI CHO BẢNG ĐIỀU KHIỂN
 # ----------------------------------------------------------------------
 @router.get("/stats")
-def get_call_stats(elder_id: Optional[int] = None, db: Session = Depends(get_db)):
+def get_call_stats(elder_id: Optional[int] = None, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """Tổng hợp KPI hiệu suất tổng đài AI hỏi thăm cho nhân viên y tế."""
-    query = db.query(AICallReport)
-    if elder_id:
-        query = query.filter(AICallReport.elder_id == elder_id)
+    query = _accessible_reports(db, current_user, elder_id)
 
     total_calls = query.count()
     completed_calls = query.filter(AICallReport.call_status == CallStatus.COMPLETED).count()

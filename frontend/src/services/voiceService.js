@@ -3,7 +3,7 @@
 // ==============================================================================
 
 import { getAudioContext, unlockAudioContext } from '../utils/soundEffects';
-import { API_BASE, speakText } from './api';
+import { API_BASE, getAuthHeaders, speakText } from './api';
 
 let sharedAudio = null;
 let currentActiveAudio = null;
@@ -60,20 +60,22 @@ export function stopAllSpeech() {
  */
 export async function unlockAllAudio() {
   // 1. Mở khóa Web Audio Context
-  await unlockAudioContext();
+  const contextUnlock = unlockAudioContext();
 
   // 2. Mở khóa HTML5 Audio Element bằng mẫu âm thanh câm cực ngắn (0.01s base64)
   const audio = getSharedAudio();
   if (audio) {
     try {
       audio.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
-      await audio.play();
+      const playback = audio.play();
+      await playback;
       audio.pause();
       console.log('>>> HTML5 Audio Player đã được mở khóa Autoplay thành công!');
     } catch (e) {
       // Bỏ qua nếu trình duyệt yêu cầu gesture sau
     }
   }
+  await contextUnlock;
 }
 
 // Quản lý bộ giọng đọc trình duyệt chuẩn tiếng Việt
@@ -410,7 +412,86 @@ export function speakWithBrowser(text, rate = 1.0, preferredVoiceKey = null) {
  * Khởi tạo nhận diện giọng nói tiếng Việt trên trình duyệt (Web Speech API)
  * Hỗ trợ options: { continuous, interimResults, lang }
  */
+function createMobileRecorder(onResult, onError, onEnd) {
+  let recorder = null;
+  let stream = null;
+  let timer = null;
+  let cancelled = false;
+  let generation = 0;
+  const release = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    stream?.getTracks().forEach((track) => track.stop());
+    stream = null;
+  };
+  return {
+    start() {
+      cancelled = false;
+      const current = ++generation;
+      // getUserMedia must be called directly from the user's tap on iOS.
+      navigator.mediaDevices.getUserMedia({ audio: true }).then((mediaStream) => {
+        if (current !== generation) {
+          mediaStream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        stream = mediaStream;
+        const mimeType = ['audio/mp4', 'audio/webm', 'audio/ogg'].find((type) => MediaRecorder.isTypeSupported(type));
+        recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+        const activeRecorder = recorder;
+        const chunks = [];
+        recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
+        recorder.onstop = async () => {
+          release();
+          if (cancelled || current !== generation) return;
+          try {
+            const blob = new Blob(chunks, { type: activeRecorder.mimeType || mimeType || 'audio/mp4' });
+            const form = new FormData();
+            form.append('audio', blob, 'speech');
+            const response = await fetch(`${API_BASE}/api/voice/transcribe`, {
+              method: 'POST', headers: getAuthHeaders(), body: form
+            });
+            if (!response.ok) throw new Error('transcription-failed');
+            const data = await response.json();
+            if (data.text) onResult?.(data.text, true);
+          } catch (error) {
+            onError?.('transcription-failed');
+          } finally {
+            onEnd?.();
+          }
+        };
+        recorder.start();
+        timer = setTimeout(() => this.stop(), 12000);
+      }).catch((error) => {
+        release();
+        onError?.(error?.name === 'NotAllowedError' ? 'not-allowed' : 'audio-capture');
+        onEnd?.();
+      });
+    },
+    stop() {
+      if (recorder?.state === 'recording') recorder.stop();
+      else generation++;
+    },
+    abort() {
+      cancelled = true;
+      generation++;
+      if (recorder?.state === 'recording') recorder.stop();
+      release();
+    }
+  };
+}
+
 export function createSpeechRecognizer(onResult, onError, onEnd, options = {}) {
+  if (/iPhone|iPad|iPod/i.test(navigator.userAgent) && navigator.mediaDevices?.getUserMedia && window.MediaRecorder) {
+    return createMobileRecorder(onResult, onError, onEnd);
+  }
+  // 1. Kiểm tra xem có đang chạy trong môi trường Capacitor/Native không
+  const isNative = window.Capacitor && window.Capacitor.isNative;
+
+  if (isNative) {
+    console.warn('Đang chạy trong môi trường Native. Web Speech API có thể không hoạt động. Vui lòng sử dụng Capacitor Voice Recorder Plugin.');
+    // Ở đây bạn nên tích hợp @capacitor-community/voice-recorder
+  }
+
   const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SpeechRecognition) {
     console.warn('Trình duyệt không hỗ trợ Web Speech API.');
@@ -422,20 +503,22 @@ export function createSpeechRecognizer(onResult, onError, onEnd, options = {}) {
   recognition.continuous = options.continuous ?? false;
   recognition.interimResults = options.interimResults ?? false;
 
+  // Thêm logic yêu cầu quyền mic cho Android WebView
+  recognition.onstart = () => {
+    console.log('>>> Mic đã được kích hoạt');
+  };
+
   recognition.onresult = (event) => {
     try {
-      let finalTranscript = '';
-      let interimTranscript = '';
-      for (let i = event.resultIndex; i < event.results.length; ++i) {
+      const parts = [];
+      let allFinal = true;
+      for (let i = 0; i < event.results.length; ++i) {
         const item = event.results[i];
-        if (item.isFinal) {
-          finalTranscript += item[0].transcript;
-        } else {
-          interimTranscript += item[0].transcript;
-        }
+        parts.push(item[0].transcript.trim());
+        if (!item.isFinal) allFinal = false;
       }
-      const full = (finalTranscript || interimTranscript || event.results[0][0].transcript || '').trim();
-      if (onResult) onResult(full, Boolean(finalTranscript));
+      const full = parts.filter(Boolean).join(' ');
+      if (full && onResult) onResult(full, allFinal);
     } catch (e) {
       console.warn('Lỗi xử lý kết quả nhận diện:', e);
     }
@@ -443,6 +526,9 @@ export function createSpeechRecognizer(onResult, onError, onEnd, options = {}) {
 
   recognition.onerror = (event) => {
     console.warn('Sự kiện lỗi Web Speech:', event.error);
+    if (event.error === 'not-allowed') {
+      alert('Vui lòng cấp quyền truy cập Microphone trong cài đặt ứng dụng!');
+    }
     if (onError) onError(event.error);
   };
 

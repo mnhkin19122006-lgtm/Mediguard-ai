@@ -17,7 +17,8 @@ import {
   Menu,
   ChevronRight,
   Smartphone,
-  Mic
+  Mic,
+  QrCode
 } from 'lucide-react';
 import ElderHome from './pages/elder/ElderHome';
 import ElderStitchApp from './pages/elder/ElderStitchApp';
@@ -26,6 +27,8 @@ import ElderDrugLookup from './pages/elder/ElderDrugLookup';
 import ElderSymptomReport from './pages/elder/ElderSymptomReport';
 import PillScanner from './pages/elder/PillScanner';
 import Login from './pages/auth/Login';
+import { PublicVisitShare, VisitShareCreator } from './pages/VisitShare';
+import { readVisitToken } from './utils/visitShareLink';
 
 import Dashboard from './pages/caregiver/Dashboard';
 import RelativeManager from './pages/caregiver/RelativeManager';
@@ -40,7 +43,10 @@ import {
   subscribeLivePing,
   connectRealtimeUpdates,
   getStoredUser,
+  setStoredUser,
   clearStoredUser,
+  establishMediaSession,
+  logoutMediaSession,
   fetchElders
 } from './services/api';
 import { playChimeSound } from './utils/soundEffects';
@@ -93,30 +99,28 @@ const SAAS_NAV_ITEMS = [
     shortLabel: 'Cài đặt',
     sublabel: 'Tài khoản, người chăm sóc & thông báo',
     icon: Settings
+  },
+  {
+    id: 'visit_share',
+    step: '07',
+    label: 'Hồ sơ đi khám QR',
+    shortLabel: 'QR đi khám',
+    sublabel: 'Chia sẻ tình trạng với bác sĩ',
+    icon: QrCode
   }
 ];
 
 export default function App() {
+  const visitToken = typeof window !== 'undefined' ? readVisitToken(window.location) : null;
+  if (visitToken) return <PublicVisitShare token={visitToken} />;
+  return <AuthenticatedApp />;
+}
+
+function AuthenticatedApp() {
   const [currentUser, setCurrentUser] = useState(() => {
-    if (typeof window !== 'undefined') {
-      const params = new URLSearchParams(window.location.search);
-      const preview = params.get('preview');
-      if (preview === 'caregiver') {
-        return { user_id: 2, username: 'anh_nam', full_name: 'Nguyễn Văn Nam (Con trai)', role: 'CAREGIVER' };
-      }
-      if (preview === 'elder') {
-        return { user_id: 1, username: 'ong_ba', full_name: 'Bác Nguyễn Văn Ba', role: 'ELDER' };
-      }
-    }
     return getStoredUser();
   });
   const [mode, setMode] = useState(() => {
-    if (typeof window !== 'undefined') {
-      const params = new URLSearchParams(window.location.search);
-      const preview = params.get('preview');
-      if (preview === 'caregiver') return 'caregiver';
-      if (preview === 'elder') return 'elder';
-    }
     const user = getStoredUser();
     return user?.role === 'CAREGIVER' ? 'caregiver' : 'elder';
   });
@@ -135,6 +139,7 @@ export default function App() {
   });
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [isPinModalOpen, setIsPinModalOpen] = useState(false);
+  const [familyPinToken, setFamilyPinToken] = useState(null);
   const [eldersList, setEldersList] = useState([]);
   const [caregiverElderId, setCaregiverElderId] = useState(() => {
     if (typeof window !== 'undefined') {
@@ -147,6 +152,19 @@ export default function App() {
     return null;
   });
   const [liveSymptomToast, setLiveSymptomToast] = useState(null);
+  const [mediaReady, setMediaReady] = useState(false);
+
+  useEffect(() => {
+    if (!currentUser?.access_token) {
+      setMediaReady(false);
+      return;
+    }
+    let cancelled = false;
+    establishMediaSession()
+      .then(() => { if (!cancelled) setMediaReady(true); })
+      .catch(() => { if (!cancelled) setMediaReady(true); });
+    return () => { cancelled = true; };
+  }, [currentUser?.access_token]);
 
   const [theme, setTheme] = useState(() => localStorage.getItem('mediguard_theme_v2') || 'light');
   const [fontScale, setFontScale] = useState(() => localStorage.getItem('mediguard_font_scale') || 'normal');
@@ -209,14 +227,15 @@ export default function App() {
       disconnectWs();
       clearInterval(timer);
     };
-  }, []);
+  }, [currentUser?.access_token]);
 
   const handleRequestCaregiverMode = () => {
     setIsPinModalOpen(true);
   };
 
-  const handlePinSuccess = () => {
+  const handlePinSuccess = (token) => {
     setIsPinModalOpen(false);
+    setFamilyPinToken(token || null);
     setMode('caregiver');
   };
 
@@ -236,7 +255,7 @@ export default function App() {
       if (elders && elders.length > 0) {
         setEldersList(elders);
         if (currentUser?.role === 'CAREGIVER') {
-          setCaregiverElderId((prev) => (elders.some((e) => e.id === prev) ? prev : null));
+          setCaregiverElderId((prev) => (elders.some((e) => e.id === prev) ? prev : (elders[0]?.id ?? null)));
         }
       } else {
         setEldersList([]);
@@ -252,10 +271,10 @@ export default function App() {
 
   const activeElderId = currentUser?.role === 'ELDER'
     ? (currentUser.user_id || currentUser.id)
-    : (caregiverElderId || null);
+    : (caregiverElderId || (eldersList.length > 0 ? eldersList[0].id : null));
   const currentElderProfile = activeElderId
-    ? (eldersList.find((e) => e.id === activeElderId) || null)
-    : null;
+    ? (eldersList.find((e) => e.id === activeElderId) || (currentUser?.role === 'ELDER' ? currentUser : null))
+    : (currentUser?.role === 'ELDER' ? currentUser : (eldersList[0] || null));
 
   const handleLoginSuccess = (user) => {
     setCurrentUser(user);
@@ -267,6 +286,8 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    setFamilyPinToken(null);
+    logoutMediaSession().catch(() => {});
     clearStoredUser();
     sessionStorage.removeItem('mediguard_selected_elder_id');
     setCaregiverElderId(null);
@@ -275,12 +296,26 @@ export default function App() {
     setElderSubPage('home');
   };
 
+  const handleSwitchToCaregiverLogin = () => {
+    setFamilyPinToken(null);
+    clearStoredUser();
+    logoutMediaSession().catch(() => {});
+    setCurrentUser(null);
+    setMode('elder');
+    setCaregiverElderId(null);
+    sessionStorage.removeItem('mediguard_selected_elder_id');
+    setCaregiverTab('schedules');
+  };
+
   const toggleTheme = () => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   };
 
   if (!currentUser) {
     return <Login onLoginSuccess={handleLoginSuccess} />;
+  }
+  if (!mediaReady) {
+    return <div role="status" className="min-h-screen flex items-center justify-center">Đang mở phiên...</div>;
   }
 
   const activeNavMeta =
@@ -316,6 +351,9 @@ export default function App() {
         </div>
       );
     }
+    if (elderSubPage === 'visit_share') {
+      return <div className="min-h-screen bg-slate-50 p-4"><button type="button" onClick={() => setElderSubPage('home')} className="mb-4 rounded-xl bg-white px-4 py-2">← Quay lại</button><VisitShareCreator elderId={activeElderId} /></div>;
+    }
     if (elderSubPage === 'voice') {
       return (
         <div className="min-h-screen bg-surface font-body-md text-on-surface">
@@ -329,6 +367,9 @@ export default function App() {
         <ElderStitchApp
           currentUser={currentUser}
           elderId={activeElderId}
+          elderProfile={currentElderProfile}
+          eldersList={eldersList}
+          onSelectElder={handleSelectElder}
           onRequestCaregiverMode={handleRequestCaregiverMode}
           onLogout={handleLogout}
           onOpenPillScanner={(sch) => {
@@ -337,6 +378,7 @@ export default function App() {
           }}
           onOpenDrugLookup={() => setElderSubPage('drug_lookup')}
           onOpenSymptomReport={() => setElderSubPage('symptom_report')}
+          onOpenVisitShare={() => setElderSubPage('visit_share')}
           livePing={livePing}
           wsConnected={wsConnected}
         />
@@ -498,7 +540,10 @@ export default function App() {
         {/* Bottom Switch to Elder Screen */}
         <div className="p-3.5 border-t border-white/10 space-y-2.5 shrink-0 bg-slate-950/30">
           <button
-            onClick={() => setMode('elder')}
+            onClick={() => {
+              setFamilyPinToken(null);
+              setMode('elder');
+            }}
             className="w-full py-2.5 px-3.5 rounded-xl bg-white/10 hover:bg-white/15 text-white border border-white/15 text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
           >
             <Smartphone className="w-4 h-4 text-[#2DD4BF]" />
@@ -647,6 +692,7 @@ export default function App() {
             <Dashboard
               elderId={activeElderId}
               currentUser={currentUser}
+              familyPinToken={familyPinToken}
               onNavigate={handleNavigateCaregiverTab}
             />
           )}
@@ -663,7 +709,13 @@ export default function App() {
           )}
 
           {caregiverTab === 'schedules' && (
-            <ScheduleManager elderId={activeElderId} currentUser={currentUser} />
+            <ScheduleManager
+              elderId={activeElderId}
+              elderProfile={currentElderProfile}
+              currentUser={currentUser}
+              onSwitchToCaregiverLogin={handleSwitchToCaregiverLogin}
+              onEldersUpdated={loadEldersList}
+            />
           )}
 
           {caregiverTab === 'vision_check' && (
@@ -671,12 +723,18 @@ export default function App() {
           )}
 
           {caregiverTab === 'logs' && (
-            <LogsView elderId={activeElderId} currentUser={currentUser} />
+            <LogsView elderId={activeElderId} currentUser={currentUser} familyPinToken={familyPinToken} />
           )}
 
           {caregiverTab === 'settings' && (
             <SettingsView
               currentUser={currentUser}
+              onProfileUpdated={(profile) => {
+                const updated = { ...currentUser, full_name: profile.full_name, phone_number: profile.phone_number };
+                const remembered = Boolean(localStorage.getItem('mediguard_user'));
+                setStoredUser(updated, remembered);
+                setCurrentUser(updated);
+              }}
               elderId={activeElderId}
               isDarkMode={theme === 'dark'}
               onToggleTheme={toggleTheme}
@@ -684,6 +742,7 @@ export default function App() {
               onChangeFontScale={setFontScale}
             />
           )}
+          {caregiverTab === 'visit_share' && <VisitShareCreator key={activeElderId || 'none'} elderId={activeElderId} />}
         </main>
 
         {/* SAAS FOOTER */}

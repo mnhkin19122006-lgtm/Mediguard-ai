@@ -19,7 +19,7 @@ import { fetchLogs, caregiverConfirm, speakText, getMediaUrl, connectRealtimeUpd
 import SymptomManager from './SymptomManager';
 import TriageBoard from '../../components/TriageBoard';
 
-export default function LogsView({ elderId = null, currentUser = null }) {
+export default function LogsView({ elderId = null, currentUser = null, familyPinToken = null }) {
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -66,7 +66,8 @@ export default function LogsView({ elderId = null, currentUser = null }) {
       await caregiverConfirm(
         logId,
         currentUser?.user_id,
-        'Người chăm sóc đã kiểm tra và duyệt an toàn từ Nhật ký theo dõi'
+        'Người chăm sóc đã kiểm tra và duyệt an toàn từ Nhật ký theo dõi',
+        familyPinToken
       );
       showToast('Đã xác nhận kiểm tra sự kiện trong nhật ký.');
       await loadLogs();
@@ -313,7 +314,7 @@ export default function LogsView({ elderId = null, currentUser = null }) {
         )}
       </section>
 
-      {subModule === 'symptoms' && <SymptomManager elderId={activeElderId} currentUser={currentUser} />}
+      {subModule === 'symptoms' && <SymptomManager elderId={activeElderId} currentUser={currentUser} familyPinToken={familyPinToken} />}
       {subModule === 'triage' && <TriageBoard />}
 
       {subModule === 'events' && (

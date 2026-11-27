@@ -2,13 +2,16 @@ import React, { useState, useEffect, useRef } from 'react';
 import { createSpeechRecognizer, playVoiceSpeech, stopAllSpeech, unlockAllAudio } from '../../services/voiceService';
 import { fastAIReply, processVoiceSpeech } from '../../services/api';
 import { playChimeSound } from '../../utils/soundEffects';
+import { formatElderSalutation } from '../../utils/elderProfile';
 
 export function resolveValidSteps(steps) {
   if (!Array.isArray(steps)) return [];
   return steps.filter((s) => typeof s === 'string' && s.trim().length > 0);
 }
 
-export default function ElderVoiceAssistantTab({ currentUser, elderId = null, onOpenSymptomReport }) {
+export default function ElderVoiceAssistantTab({ currentUser, elderId = null, elderProfile = null, onOpenSymptomReport }) {
+  const activeProfile = elderProfile || (currentUser?.role === 'ELDER' ? currentUser : null);
+  const salutationInfo = formatElderSalutation(activeProfile);
   const [isListening, setIsListening] = useState(false);
   const [isPlayingVoice, setIsPlayingVoice] = useState(false);
   const [statusText, setStatusText] = useState('Chạm vào micro để Bác nói');
@@ -24,7 +27,7 @@ export default function ElderVoiceAssistantTab({ currentUser, elderId = null, on
       'Uống từ từ một ngụm nước ấm nhỏ.',
       'Cần hỏi về giờ uống thuốc hay đo huyết áp, Bác cứ hỏi cháu nhé!'
     ],
-    familyNote: 'Cháu luôn đồng hành và gửi thông báo an tâm cho con cháu Bác.'
+    familyNote: ''
   });
 
   const [currentTime, setCurrentTime] = useState(() => {
@@ -62,7 +65,7 @@ export default function ElderVoiceAssistantTab({ currentUser, elderId = null, on
             if (text && text.trim().length >= 2 && !isExecutingRef.current) {
               handleAskQuestion(text.trim());
             }
-          }, 850);
+          }, 2500);
         }
       },
       (err) => {
@@ -73,6 +76,9 @@ export default function ElderVoiceAssistantTab({ currentUser, elderId = null, on
           setStatusText('Chưa được cấp quyền Micro');
         } else if (err === 'no-speech') {
           setStatusText('Chưa nghe rõ, Bác chạm lại micro nhé');
+        } else if (err === 'transcription-failed') {
+          setMicNotice('Đã thu âm nhưng chưa chuyển được thành chữ. Hãy thử lại khi mạng ổn định.');
+          setStatusText('Chưa nhận diện được giọng nói');
         } else {
           setStatusText('Chạm vào micro để Bác nói');
         }
@@ -100,8 +106,9 @@ export default function ElderVoiceAssistantTab({ currentUser, elderId = null, on
     };
   }, []);
 
-  const toggleMicrophone = async () => {
-    await unlockAllAudio();
+  const toggleMicrophone = () => {
+    stopAllSpeech();
+    void unlockAllAudio();
     if (isListening) {
       if (recognizerRef.current) {
         try { recognizerRef.current.stop(); } catch (e) {}
@@ -115,7 +122,6 @@ export default function ElderVoiceAssistantTab({ currentUser, elderId = null, on
         return;
       }
       playChimeSound();
-      stopAllSpeech();
       setIsListening(true);
       setMicNotice('');
       setStatusText('Cháu đang lắng nghe Bác nói...');
@@ -155,6 +161,7 @@ export default function ElderVoiceAssistantTab({ currentUser, elderId = null, on
     const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')} Hôm nay`;
     setUserQuestion(`“${queryText}”`);
     setQuestionTime(timeStr);
+    setMicNotice('');
     setStatusText('Cháu đang suy nghĩ giải đáp cho Bác...');
 
     try {
@@ -178,20 +185,20 @@ export default function ElderVoiceAssistantTab({ currentUser, elderId = null, on
       }
 
       if (!replyText) {
-        const lowerQ = queryText.toLowerCase();
-        if (lowerQ.includes('uống rồi') || lowerQ.includes('uống xong') || lowerQ.includes('đã uống')) {
-          replyText = 'Dạ thưa Bác, cháu đã ghi nhận Bác vừa uống xong thuốc cữ này rồi ạ! Bác uống thêm chút nước ấm và nghỉ ngơi nhé.';
-        } else if (lowerQ.includes('chóng mặt') || lowerQ.includes('đau đầu') || lowerQ.includes('mệt') || lowerQ.includes('ngã')) {
-          replyText = 'Dạ thưa Bác, cháu đã ghi nhận Bác đang cảm thấy không khỏe. Bác hãy ngồi hoặc nằm nghỉ ngơi tại chỗ, uống một ngụm nước ấm nhỏ và nhờ người nhà hỗ trợ ngay nhé!';
-        } else {
-          replyText = 'Dạ thưa Bác, cháu là Chị Google trợ lý của Bác đây ạ. Cháu đã tiếp nhận câu hỏi của Bác. Bác nhớ uống nước ấm đầy đủ, uống thuốc đúng giờ và nghỉ ngơi điều độ nhé!';
-        }
+        replyText = 'Xin lỗi Bác, cháu chưa kết nối được để trả lời câu hỏi này. Bác vui lòng thử lại sau một lát ạ.';
+        setMicNotice('Không thể kết nối trợ lý AI. Vui lòng thử lại.');
+      } else if (resp?.intent === 'COMPANION_CHAT') {
+        setMicNotice(resp.llm_error_type === 'quota_exhausted'
+          ? 'AI hội thoại đã hết hạn mức API. Người chăm sóc cần cập nhật hạn mức hoặc khóa API.'
+          : resp.llm_error_type === 'auth_error'
+            ? 'Khóa API hội thoại không hợp lệ. Người chăm sóc cần cập nhật khóa API.'
+            : 'AI hội thoại chưa kết nối được; câu trả lời này do chế độ dự phòng tạo ra.');
       }
 
-      const name = currentUser?.full_name ? currentUser.full_name.split(' ').pop() : 'An';
+      const salutation = salutationInfo.salutation;
       const formattedGreeting = replyText.toLowerCase().startsWith('dạ')
         ? replyText
-        : `Dạ thưa Bác ${name}, ${replyText}`;
+        : `Dạ thưa ${salutation}, ${replyText}`;
 
       const validSteps = resolveValidSteps(resp?.steps);
 
@@ -199,7 +206,7 @@ export default function ElderVoiceAssistantTab({ currentUser, elderId = null, on
       setAiAnswer({
         greeting: formattedGreeting,
         steps: validSteps,
-        familyNote: 'Cháu đã tự động lưu câu hỏi và gửi thông báo an tâm cho người thân của Bác.'
+        familyNote: ''
       });
 
       setStatusText('Chạm vào micro hoặc gõ câu hỏi cho cháu');
@@ -207,12 +214,12 @@ export default function ElderVoiceAssistantTab({ currentUser, elderId = null, on
       handlePlayVoice(formattedGreeting, audioUrl);
     } catch (e) {
       console.error('Lỗi hỏi AI:', e);
-      const name = currentUser?.full_name ? currentUser.full_name.split(' ').pop() : 'An';
-      const fallbackReply = `Dạ thưa Bác ${name}, cháu là Chị Google trợ lý của Bác đây ạ. Cháu đã tiếp nhận câu hỏi "${queryText}". Bác nhớ uống đủ nước ấm, uống thuốc theo đơn và nghỉ ngơi tĩnh dưỡng Bác nhé!`;
+      const fallbackReply = 'Xin lỗi Bác, cháu chưa kết nối được để trả lời câu hỏi này. Bác vui lòng thử lại sau một lát ạ.';
+      setMicNotice(`Không thể kết nối trợ lý AI: ${e.message || 'Lỗi kết nối'}`);
       setAiAnswer({
         greeting: fallbackReply,
         steps: [],
-        familyNote: 'Cháu luôn đồng hành và sẵn sàng hỗ trợ Bác 24/7.'
+        familyNote: ''
       });
       setStatusText('Chạm vào micro hoặc gõ câu hỏi cho cháu');
       handlePlayVoice(fallbackReply, null);
@@ -242,7 +249,7 @@ export default function ElderVoiceAssistantTab({ currentUser, elderId = null, on
     setIsPlayingVoice(false);
   };
 
-  const elderDisplayName = currentUser?.full_name ? currentUser.full_name.split(' ').pop() : 'An';
+  const elderDisplayName = salutationInfo.salutation;
 
   return (
     <div className="flex flex-col w-full pb-8 space-y-space-md">
@@ -257,7 +264,7 @@ export default function ElderVoiceAssistantTab({ currentUser, elderId = null, on
               Chị Google - Trợ lý Y tế
             </h1>
             <p className="font-body-md text-body-md text-on-surface-variant">
-              Bác nói điều muốn hỏi, cháu là Chị Google luôn lắng nghe Bác
+              {salutationInfo.honorific} nói điều muốn hỏi, cháu là Chị Google luôn lắng nghe {salutationInfo.honorific}
             </p>
           </div>
         </div>
@@ -365,7 +372,7 @@ export default function ElderVoiceAssistantTab({ currentUser, elderId = null, on
         <div className="flex flex-col items-end pl-8">
           <div className="flex items-center gap-2 mb-1.5">
             <span className="font-label-md text-label-md text-on-surface-variant font-semibold">
-              Bác {elderDisplayName} vừa nói
+              {elderDisplayName} vừa nói
             </span>
             <div className="w-7 h-7 rounded-full bg-primary-fixed text-primary font-bold flex items-center justify-center text-xs shadow-sm">
               {elderDisplayName[0]}
@@ -411,10 +418,10 @@ export default function ElderVoiceAssistantTab({ currentUser, elderId = null, on
             )}
 
             {/* Family notification reassurance */}
-            <div className="flex items-center gap-2 p-2.5 rounded-lg bg-surface-container text-secondary font-label-md text-label-md">
+            {aiAnswer.familyNote && <div className="flex items-center gap-2 p-2.5 rounded-lg bg-surface-container text-secondary font-label-md text-label-md">
               <span className="material-symbols-outlined text-[22px]">family_restroom</span>
               <span>{aiAnswer.familyNote}</span>
-            </div>
+            </div>}
           </div>
 
           {/* READ ALOUD BUTTON (LOA ĐỌC TO CÂU TRẢ LỜI) */}

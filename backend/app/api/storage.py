@@ -3,7 +3,7 @@ import os
 import mimetypes
 from pathlib import Path
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Cookie, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
@@ -13,7 +13,8 @@ from app.models.user import User, Role
 from app.models.medication import Medication
 from app.models.schedule import Schedule
 from app.models.interaction_log import InteractionLog
-from app.core.security import get_current_user_flexible, security_scheme
+from app.models.stored_file import StoredFile
+from app.core.security import get_current_user, security_scheme
 from fastapi.security import HTTPAuthorizationCredentials
 
 router = APIRouter(tags=["Storage"])
@@ -28,13 +29,16 @@ ALLOWED_CATEGORIES = {
 
 def get_optional_current_user(
     auth: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
-    token_query: Optional[str] = Query(None, alias="token"),
+    media_session: Optional[str] = Cookie(None, alias="mediguard_media_session"),
     db: Session = Depends(get_db)
 ) -> Optional[User]:
-    """Lấy người dùng hiện tại nếu có token, không ném lỗi 401 nếu thiếu (dành cho tệp âm thanh public)."""
+    """Authenticate media with a header or a same-site HttpOnly session cookie."""
     try:
-        return get_current_user_flexible(auth=auth, token_query=token_query, db=db)
-    except Exception:
+        credential = auth
+        if not credential and media_session:
+            credential = HTTPAuthorizationCredentials(scheme="Bearer", credentials=media_session)
+        return get_current_user(auth=credential, db=db)
+    except HTTPException:
         return None
 
 
@@ -67,22 +71,26 @@ def _serve_file_secure(category: str, filename: str, current_user: Optional[User
             detail="Tệp không tồn tại"
         )
 
-    # Tệp âm thanh TTS phục vụ đọc câu thoại cho người già -> Cho phép phát ngay lập tức
-    if category == "audio_cache":
-        mime_type, _ = mimetypes.guess_type(str(target_path))
-        return FileResponse(path=str(target_path), media_type=mime_type or "audio/mpeg")
-
     # Đối với dữ liệu hình ảnh nhạy cảm của người bệnh: bắt buộc phải có tài khoản xác thực
     if not current_user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Yêu cầu xác thực tài khoản để truy cập tài nguyên hình ảnh y tế"
+            detail="Yêu cầu xác thực tài khoản để truy cập tài nguyên y tế"
         )
 
     # 2. Phân quyền và kiểm tra IDOR tài nguyên hình ảnh
     if current_user.role == Role.ADMIN:
         # Admin có toàn quyền xem các tệp lưu trữ
         pass
+    elif category == "audio_cache":
+        # Legacy TTS cache has no owner metadata. Restrict it to authenticated
+        # sessions until per-user audio ownership is available.
+        pass
+    elif (ownership := db.query(StoredFile).filter_by(category=category, filename=filename).first()) is not None:
+        allowed = (current_user.can_access_elder(ownership.elder_id) if ownership.elder_id is not None
+                   else ownership.owner_user_id == current_user.id)
+        if not allowed:
+            raise HTTPException(403, "Không có quyền truy cập tệp này")
     elif category == "reference_images":
         # Kiểm tra xem ảnh mẫu này thuộc thuốc hay cữ thuốc của người cao tuổi nào
         med = db.query(Medication).filter(Medication.reference_image == filename).first()
@@ -103,7 +111,10 @@ def _serve_file_secure(category: str, filename: str, current_user: Optional[User
         else:
             # Ảnh thuốc mẫu chung trong danh mục chuẩn (e.g. ref_amlodipine.jpg)
             # Người dùng đã đăng nhập hợp lệ được phép xem
-            pass
+            from app.api.drugs import DRUG_DATABASE
+            catalog_files = {item.get("image_url", "") for item in DRUG_DATABASE}
+            if f"/storage/reference_images/{filename}" not in catalog_files:
+                raise HTTPException(403, "Tệp chưa có thông tin chủ sở hữu")
 
     elif category in ["captured_images", "uploaded_checks"]:
         # Kiểm tra liên kết elder qua tên tệp hoặc nhật ký
@@ -116,13 +127,15 @@ def _serve_file_secure(category: str, filename: str, current_user: Optional[User
                     detail="Không có quyền truy cập ảnh chụp của người cao tuổi này"
                 )
         else:
-            log_entry = db.query(InteractionLog).filter(InteractionLog.notes.like(f"%{filename}%")).first()
+            log_entry = db.query(InteractionLog).filter(InteractionLog.notes.contains(filename, autoescape=True)).first()
             if log_entry and log_entry.elder_id:
                 if not current_user.can_access_elder(log_entry.elder_id):
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="Không có quyền truy cập ảnh chụp của người cao tuổi này"
                     )
+            else:
+                raise HTTPException(403, "Tệp chưa có thông tin chủ sở hữu")
 
     mime_type, _ = mimetypes.guess_type(str(target_path))
     return FileResponse(path=str(target_path), media_type=mime_type or "application/octet-stream")

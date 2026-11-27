@@ -45,8 +45,8 @@ def verify_kiosk_pin(pin: str) -> bool:
     Loại bỏ hardcoded PIN backdoor để chỉ xác thực theo biến môi trường CAREGIVER_PIN.
     """
     input_pin = str(pin).strip()
-    configured_pin = str(CAREGIVER_PIN).strip() if CAREGIVER_PIN else "1234"
-    return bool(input_pin and input_pin == configured_pin)
+    configured_pin = str(CAREGIVER_PIN or "").strip()
+    return bool(configured_pin and configured_pin != "1234" and input_pin == configured_pin)
 
 def get_current_user(
     auth: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
@@ -141,6 +141,16 @@ def get_current_user_flexible(
     return user
 
 
+def has_family_pin_scope(auth: Optional[HTTPAuthorizationCredentials], current_user: User) -> bool:
+    if not auth or not auth.credentials:
+        return False
+    try:
+        payload = jwt.decode(auth.credentials, SECRET_KEY, algorithms=[ALGORITHM])
+    except JWTError:
+        return False
+    return payload.get("scope") == "family_pin_confirm" and payload.get("user_id") == current_user.id
+
+
 def require_elder_access(elder_id: int, current_user: User) -> None:
     """
     Xác thực quyền truy cập đối với elder_id cụ thể.
@@ -163,4 +173,26 @@ def require_caregiver_or_admin(current_user: User = Depends(get_current_user)) -
             detail="Yêu cầu quyền người chăm sóc hoặc quản trị viên"
         )
     return current_user
+
+
+def require_admin(current_user: User = Depends(get_current_user)) -> User:
+    if current_user.role != Role.ADMIN:
+        raise HTTPException(403, "Yêu cầu quyền quản trị viên")
+    return current_user
+
+
+def websocket_token(websocket) -> str:
+    header = websocket.headers.get("authorization", "")
+    if header.lower().startswith("bearer "):
+        return header[7:].strip()
+    for protocol in websocket.scope.get("subprotocols", []):
+        if protocol.startswith("bearer."):
+            return protocol[len("bearer."):]
+    return websocket.query_params.get("token", "")
+
+
+def user_from_token(token: str, db: Session) -> User:
+    return get_current_user(
+        auth=HTTPAuthorizationCredentials(scheme="Bearer", credentials=token), db=db
+    )
 

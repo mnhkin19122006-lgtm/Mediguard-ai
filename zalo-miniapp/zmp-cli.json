@@ -1,0 +1,11 @@
+{
+  "name": "MediGuard AI",
+  "framework": "react",
+  "package": "zmp-sdk",
+  "newProject": false,
+  "theming": {
+    "customColor": true,
+    "color": "#0D9488",
+    "darkTheme": false
+  }
+}

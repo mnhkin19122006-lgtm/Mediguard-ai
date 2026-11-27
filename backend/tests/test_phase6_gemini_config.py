@@ -437,9 +437,9 @@ def test_llm_error_does_not_corrupt_session_and_gives_transparent_notice():
     """
     from app.core.llm_service import get_smart_llm_reply
 
-    with patch("app.core.llm_service.get_gemini_key", return_value="AIzaSyValidFormatKey1234567890123456"):
+    with patch("app.core.llm_service.get_groq_key", return_value="gsk_valid-format-key-1234567890123456"):
         with patch("app.core.llm_service.get_openai_key", return_value=""):
-            with patch("app.core.llm_service.query_gemini_llm", return_value={"text": None, "model": "gemini-3.5-flash-lite", "grounding_used": False, "sources": [], "error_type": "rate_limit"}):
+            with patch("app.core.llm_service.query_groq_llm", return_value={"text": None, "error_type": "rate_limit"}):
                 res = asyncio.run(get_smart_llm_reply(
                     user_text="Giải thích về hiện tượng thủy triều",
                     return_metadata=True
@@ -537,27 +537,19 @@ def test_grounding_without_citations_does_not_fabricate_sources():
         assert res["sources"] == []
 
 
-def test_search_error_fallback_without_grounding():
-    """
-    Khi tìm kiếm bị lỗi công cụ (search_error):
-    get_smart_llm_reply tự động thử lại không dùng grounding và đánh dấu search_failed.
-    """
+def test_live_search_without_grounding_uses_safe_fallback():
     from app.core.llm_service import get_smart_llm_reply
 
-    with patch("app.core.llm_service.query_gemini_llm") as mock_query:
-        # Lần 1 lỗi search_error, Lần 2 thành công không grounding
-        mock_query.side_effect = [
-            {"text": None, "model": "gemini-3.5-flash-lite", "grounding_used": False, "sources": [], "error_type": "search_error"},
-            {"text": "Dạ thưa Bác, hiện chưa thể tra cứu mạng nhưng theo cháu biết thì thông tin như sau.", "model": "gemini-3.5-flash-lite", "grounding_used": False, "sources": [], "error_type": None}
-        ]
-        with patch("app.core.llm_service.get_gemini_key", return_value="AIzaSyValidKeyForTest123456"):
-            res = asyncio.run(get_smart_llm_reply(
-                user_text="Tin tức thời sự hôm nay có gì?",
-                use_grounding=True,
-                return_metadata=True
-            ))
-            assert res is not None
-            assert res.get("search_failed") is True
-            assert res["grounding_used"] is False
-            assert "Dạ thưa Bác" in res["text"]
+    with patch("app.core.llm_service.get_groq_key", return_value="gsk_valid-key-for-test-123456"), \
+         patch("app.core.llm_service.query_groq_llm") as groq:
+        res = asyncio.run(get_smart_llm_reply(
+            user_text="Tin tức thời sự hôm nay có gì?",
+            use_grounding=True,
+            return_metadata=True,
+        ))
 
+    groq.assert_not_called()
+    assert res["model"] == "contextual_fallback"
+    assert res["error_type"] == "search_unavailable"
+    assert res["grounding_used"] is False
+    assert res["sources"] == []

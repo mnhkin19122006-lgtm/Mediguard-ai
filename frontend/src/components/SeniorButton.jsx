@@ -54,8 +54,12 @@ export default function SeniorButton({
   return (
     <button
       onClick={onClick}
+      onMouseDown={(e) => {
+        // Thêm phản hồi tức thì cho mobile
+        if (onClick) onClick(e);
+      }}
       disabled={disabled}
-      className={`min-h-[82px] sm:min-h-[90px] px-5 sm:px-6 py-4 rounded-2xl flex items-center justify-between gap-4 transition-all duration-150 active:scale-[0.99] disabled:opacity-50 disabled:cursor-not-allowed select-none text-left cursor-pointer group ${
+      className={`min-h-[82px] sm:min-h-[90px] px-5 sm:px-6 py-4 rounded-2xl flex items-center justify-between gap-4 transition-all duration-150 active:scale-[0.95] disabled:opacity-50 disabled:cursor-not-allowed select-none text-left cursor-pointer group touch-manipulation ${
         variantStyles[variant] || variantStyles.primary
       } ${className}`}
     >
